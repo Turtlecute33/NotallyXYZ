@@ -13,6 +13,9 @@ The sync protocol is in [`PROTOCOL.md`](../server/PROTOCOL.md) of the server.
 - Images, files and audio playback; add images and files from disk
 - Reminders with repetition, as local notifications
 - Live sync while the app is active (long poll), conflict-free field merge with the Android app
+- Clipboard recording: a button in the formatting bar of a text note. While it is on, each text
+  that you copy in another app goes to a new line at the end of the note. Copies that a password
+  manager marks as concealed are skipped
 - Appearance settings: theme, text size, grid or list, note preview on or off, preview lines and
   list items, labels, images and date on cards
 

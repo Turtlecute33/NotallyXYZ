@@ -13,6 +13,13 @@ final class EditorController {
     func setLink(_ url: String?) { textView?.setLink(url) }
     func clearFormatting() { textView?.clearFormatting() }
     var selectedLink: String? { textView?.selectedLink }
+
+    /// Adds `line` as a new line at the end of the text.
+    func appendLine(_ line: String) {
+        guard let view = textView else { return }
+        let text = view.string
+        view.append((text.isEmpty || text.hasSuffix("\n") ? "" : "\n") + line)
+    }
 }
 
 /// NSTextView that grows with its content and maps formatting to span flags.
@@ -94,6 +101,14 @@ final class RichTextView: NSTextView {
         if let url, !url.isEmpty { storage.addAttribute(.link, value: url, range: range) } else { storage.removeAttribute(.link, range: range) }
         didChangeText()
         onFormatChange?()
+    }
+
+    /// Adds plain text at the end, as one undo step. The selection stays.
+    func append(_ text: String) {
+        guard isEditable, let storage = textStorage else { return }
+        guard shouldChangeText(in: NSRange(location: storage.length, length: 0), replacementString: text) else { return }
+        storage.append(SpanText.editable(text, []))
+        didChangeText()
     }
 
     func clearFormatting() {

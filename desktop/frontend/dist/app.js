@@ -491,6 +491,7 @@ document.addEventListener('keydown', (e) => {
 rt.EventsOn('changed', () => refresh());
 rt.EventsOn('status', (st) => { if (app.state) app.state.status = st; renderStatus(st); });
 rt.EventsOn('open', (id) => openNote(id));
+rt.EventsOn('clip', (text) => app.editor?.addClip(text));
 rt.EventsOn('reminder', (r) => toast('⏰ ' + r.title, { label: 'Open', run: () => openNote(r.id) }, 15000));
 // Go holds the first close of the window. Save the pending change (and wait for a save that runs), then quit.
 rt.EventsOn('quit', async () => {

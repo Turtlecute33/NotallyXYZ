@@ -17,6 +17,9 @@ server (`server/seal`).
 - Reminders with repetition, as system notifications while the app runs. A notification shows the
   note title only, because the system can keep notification text on disk
 - Live sync (long poll), conflict-free field merge with the Android and macOS apps
+- Clipboard recording (Windows only): a button in the format bar of a text note. While it is on,
+  each text that you copy in another app goes to a new line at the end of the note. Copies that a
+  password manager marks as private are skipped
 - Appearance settings: theme, text size, grid or list, note preview on or off, preview length,
   labels, images and dates on cards
 

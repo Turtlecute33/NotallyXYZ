@@ -92,6 +92,7 @@ export class NoteEditor {
     this.renderLabels();
     this.el.appendChild(h('div', { class: 'editor-scroll' }, page));
     if (n.type === 'NOTE' && this.editable) this.el.appendChild(this.formatBar());
+    else this.stopRecording(); // without the format bar the user cannot see or stop it
     if (this.isDraft) requestAnimationFrame(() => (n.type === 'NOTE' ? this.rich.el : title).focus());
   }
 
@@ -144,13 +145,52 @@ export class NoteEditor {
       b.addEventListener('mousedown', (e) => e.preventDefault()); // keep the text selection
       return b;
     };
-    return h('div', { class: 'format-bar' },
+    const bar = h('div', { class: 'format-bar' },
       btn('bold', 'Bold (Ctrl+B)', () => this.rich.toggle(B)),
       btn('italic', 'Italic (Ctrl+I)', () => this.rich.toggle(I)),
       btn('code', 'Monospace', () => this.rich.toggle(M)),
       btn('strike', 'Strikethrough', () => this.rich.toggle(S)),
       btn('link', 'Link', () => this.editLink()),
       btn('eraser', 'Clear formatting', () => this.rich.clearFormat()));
+    this.recordBtn = null;
+    if (this.app.state.platform === 'windows') {
+      this.recordBtn = btn('clipboard', '', () => this.toggleRecording());
+      bar.appendChild(this.recordBtn);
+      this.showRecording();
+    }
+    return bar;
+  }
+
+  // Clipboard recording: each text that the user copies in another app goes to a new line at the end.
+  async toggleRecording() {
+    if (this.recording) { this.stopRecording(); return; }
+    try { await api().StartClipboardRecording(); } catch (e) { toast(errText(e)); return; }
+    this.recording = true;
+    this.showRecording();
+    toast('Clipboard recording is on. Text that you copy in other apps goes to the end of this note.');
+  }
+
+  stopRecording() {
+    if (!this.recording) return;
+    this.recording = false;
+    api().StopClipboardRecording();
+    this.showRecording();
+  }
+
+  showRecording() {
+    const b = this.recordBtn;
+    if (!b) return;
+    const title = this.recording ? 'Stop clipboard recording' : 'Record clipboard: text that you copy in other apps goes to new lines of this note';
+    b.classList.toggle('on', !!this.recording);
+    b.title = title;
+    b.setAttribute('aria-label', title);
+  }
+
+  // A text that the user copied in another app while the note records.
+  addClip(text) {
+    if (!this.recording || !this.rich || !this.editable) return;
+    const t = this.rich.text;
+    this.rich.append((t && !t.endsWith('\n') ? '\n' : '') + text);
   }
 
   async editLink() {
@@ -221,6 +261,7 @@ export class NoteEditor {
 
   // Resolves false, and the editor stays open, if the change could not be saved (the toast says why).
   async close() {
+    this.stopRecording();
     if (!(await this.save())) return false;
     if (this.closed) return true;
     this.closed = true;

@@ -42,6 +42,9 @@ type App struct {
 
 	// Set at the first close. Then the next close or Quit does not wait for the UI.
 	quitting atomic.Bool
+
+	// Closed to stop the clipboard recording (Windows only), nil when it does not run.
+	clipStop chan struct{}
 }
 
 // Config is device state that is not a preference.

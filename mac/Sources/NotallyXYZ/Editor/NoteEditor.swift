@@ -53,6 +53,7 @@ struct NoteEditor: View {
             mergeRemote()
         }
         .onDisappear {
+            ClipboardRecorder.shared.stop(id)
             flush()
             // The store refused the text (too long, write error). Do not lose it: open the editor again.
             if let note, !note.isEmpty, model.store != nil,
@@ -75,6 +76,10 @@ struct NoteEditor: View {
             }
         }
         .onChange(of: model.store?.waiting.contains(id) == true) { _, waits in if waits { mergeRemote() } }
+        // Without the formatting bar the user cannot see or stop the recording.
+        .onChange(of: note.map { !$0.isReadOnly && $0.folder != .deleted } ?? false) { _, editable in
+            if !editable { ClipboardRecorder.shared.stop(id) }
+        }
         .sheet(isPresented: $showReminders) { RemindersSheet(note: binding(\.reminders, content: false)) }
         .fileImporter(isPresented: Binding(get: { importing != nil }, set: { if !$0 { importing = nil } }),
                       allowedContentTypes: importing == .image ? [.image] : [.item],
@@ -124,7 +129,8 @@ struct NoteEditor: View {
             }
             .overlay(alignment: .bottom) {
                 if editable {
-                    FormattingBar(controller: controller) {
+                    FormattingBar(controller: controller, recording: ClipboardRecorder.shared.noteID == id,
+                                  onRecord: toggleRecording) {
                         linkText = controller.selectedLink ?? ""
                         editingLink = true
                     }
@@ -275,6 +281,16 @@ struct NoteEditor: View {
         guard !store.waiting.contains(id) else { return }  // open in another window too, or failed
         self.note = model.note(id)
         lastSaved = self.note
+    }
+
+    /// Clipboard recording: each text that the user copies in another app goes to a new line at the end.
+    private func toggleRecording() {
+        let recorder = ClipboardRecorder.shared
+        if recorder.noteID == id {
+            recorder.stop()
+        } else {
+            recorder.start(id) { [controller] text in controller.appendLine(text) }
+        }
     }
 
     private func setAll(_ n: inout Note, _ checked: Bool) {

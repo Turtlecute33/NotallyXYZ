@@ -3,6 +3,8 @@ import SwiftUI
 /// Floating glass bar of a text note, like the NotallyX formatting toolbar.
 struct FormattingBar: View {
     let controller: EditorController
+    let recording: Bool
+    let onRecord: () -> Void
     let onLink: () -> Void
 
     var body: some View {
@@ -14,6 +16,12 @@ struct FormattingBar: View {
                 button("strikethrough", "Strikethrough (⇧⌘X)") { controller.toggle(.strikethrough) }
                 button("chevron.left.forwardslash.chevron.right", "Monospace (⇧⌘M)") { controller.toggle(.monospace) }
                 button("eraser", "Clear formatting") { controller.clearFormatting() }
+                Divider().frame(height: 18)
+                button(recording ? "list.clipboard.fill" : "list.clipboard",
+                       recording ? "Stop clipboard recording"
+                           : "Record clipboard: text that you copy in other apps goes to new lines of this note",
+                       action: onRecord)
+                    .foregroundStyle(recording ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 6)

@@ -255,6 +255,18 @@ export class RichText {
     this.changed();
   }
 
+  // Adds plain text at the end, as one undo step. The selection stays.
+  append(str) {
+    const sel = this.getSel();
+    this.push(false);
+    this.text += str;
+    this.marks = this.marks.concat(new Array(str.length).fill(0));
+    this.links = this.links.concat(new Array(str.length).fill(undefined));
+    this.edited = true;
+    this.render(sel);
+    this.changed();
+  }
+
   onInput() {
     if (this.composing) return;
     const N = this.readText();
