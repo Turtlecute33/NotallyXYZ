@@ -110,7 +110,8 @@ backups are paused.
 ## Download
 
 Get the files from [Releases](https://github.com/Turtlecute33/NotallyXYZ/releases). Update the
-server and all apps together.
+server and all apps together. The Android app has its own releases and numbers
+(`android-<version>`). A release has only the platforms that changed.
 
 | Platform | File |
 |----------|------|
@@ -236,9 +237,15 @@ equal notes at the first sync.
 <details>
 <summary><b>Releases</b> (maintainer)</summary>
 
-- `./release.zsh <version>` builds the signed Android APK and the macOS disk image into
-  `dist/<version>/`, with `SHA256SUMS`. The Android signing key and the macOS signing identity
-  stay on the build Mac, in `~/.config/notallyxyz/`. Back up both.
+- Android: increase `app.versionName` and `app.versionCode` in `android/gradle.properties`.
+  `./release.zsh android` builds the signed APK into `dist/android-<versionName>/`, with
+  `SHA256SUMS`. The release tag is `android-<versionName>`. The tag and the version name must be
+  the same, because app updaters compare the installed version name with the tag. This tag does
+  not start the GitHub Actions builds.
+- macOS, Linux, Windows and server: `./release.zsh <version>` builds the macOS disk image into
+  `dist/<version>/`, with `SHA256SUMS`. The release tag is `v<version>`.
+- The Android signing key and the macOS signing identity stay on the build Mac, in
+  `~/.config/notallyxyz/`. Back up both.
 - When a `v*` tag is pushed, GitHub Actions builds the Linux and Windows files
   ([desktop.yml](.github/workflows/desktop.yml)) and the server image
   ([server-image.yml](.github/workflows/server-image.yml)), and adds the desktop files to
