@@ -21,7 +21,6 @@ import com.philkes.notallyx.presentation.activity.ConfigureWidgetActivity
 import com.philkes.notallyx.presentation.activity.note.EditActivity.Companion.EXTRA_SELECTED_BASE_NOTE
 import com.philkes.notallyx.presentation.activity.note.EditListActivity
 import com.philkes.notallyx.presentation.activity.note.EditNoteActivity
-import com.philkes.notallyx.presentation.extractColor
 import com.philkes.notallyx.presentation.getContrastFontColor
 import com.philkes.notallyx.presentation.view.note.listitem.findChildrenPositions
 import com.philkes.notallyx.presentation.view.note.listitem.findParentPosition
@@ -257,8 +256,7 @@ class WidgetProvider : AppWidgetProvider() {
                                 )
                             }
                             val preferences = NotallyXPreferences.getInstance(context)
-                            val (backgroundColor, _) =
-                                context.extractWidgetColors(color, preferences)
+                            val (backgroundColor, _) = context.extractWidgetColors(preferences)
                             setInt(R.id.Layout, "setBackgroundColor", backgroundColor)
                         }
                     manager.updateAppWidget(id, view)
@@ -316,24 +314,18 @@ class WidgetProvider : AppWidgetProvider() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
             )
 
-        fun Context.extractWidgetColors(
-            color: String,
-            preferences: NotallyXPreferences,
-        ): Pair<Int, Int> {
-            val backgroundColor =
-                if (color == BaseNote.COLOR_DEFAULT) {
-                    val id =
-                        when (preferences.theme.value) {
-                            Theme.DARK -> R.color.ContainerDark
-                            Theme.SUPER_DARK -> R.color.ContainerSuperDark
-                            Theme.LIGHT -> R.color.ContainerLight
-                            Theme.FOLLOW_SYSTEM -> {
-                                if (isSystemInDarkMode()) R.color.ContainerDark
-                                else R.color.ContainerLight
-                            }
-                        }
-                    ContextCompat.getColor(this, id)
-                } else extractColor(color)
+        /** The widget uses the colors of the app theme, not the color of the note. */
+        fun Context.extractWidgetColors(preferences: NotallyXPreferences): Pair<Int, Int> {
+            val id =
+                when (preferences.theme.value) {
+                    Theme.DARK -> R.color.ContainerDark
+                    Theme.SUPER_DARK -> R.color.ContainerSuperDark
+                    Theme.LIGHT -> R.color.ContainerLight
+                    Theme.FOLLOW_SYSTEM -> {
+                        if (isSystemInDarkMode()) R.color.ContainerDark else R.color.ContainerLight
+                    }
+                }
+            val backgroundColor = ContextCompat.getColor(this, id)
             return Pair(backgroundColor, getContrastFontColor(backgroundColor))
         }
 

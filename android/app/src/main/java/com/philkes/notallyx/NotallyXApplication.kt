@@ -6,6 +6,7 @@ import android.app.Application
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -69,6 +70,7 @@ class NotallyXApplication : Application(), Application.ActivityLifecycleCallback
     private var unlockReceiver: UnlockReceiver? = null
     private var startedActivities = 0
     private var syncInProcess = false
+    private var lastNightMode = Configuration.UI_MODE_NIGHT_UNDEFINED
     private val handler = Handler(Looper.getMainLooper())
     /** Rotation, theme changes and system pickers stop all activities for a moment. */
     private val toBackground = Runnable { SyncManager.get(this).setForeground(false) }
@@ -90,6 +92,7 @@ class NotallyXApplication : Application(), Application.ActivityLifecycleCallback
             .apply()
         registerActivityLifecycleCallbacks(this)
         preferences = NotallyXPreferences.getInstance(this)
+        lastNightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         if (preferences.useDynamicColors.value) {
             if (DynamicColors.isDynamicColorAvailable()) {
                 DynamicColors.applyToActivitiesIfAvailable(this)
@@ -220,6 +223,17 @@ class NotallyXApplication : Application(), Application.ActivityLifecycleCallback
                     }
                 }
             }
+        }
+    }
+
+    /** The widgets have the colors of the system theme: a change of the dark mode redraws them. */
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val nightMode = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (nightMode == lastNightMode) return
+        lastNightMode = nightMode
+        if (syncInProcess && preferences.theme.value == Theme.FOLLOW_SYSTEM) {
+            WidgetProvider.updateWidgets(this, locked = preferences.isLockEnabled && locked.value)
         }
     }
 

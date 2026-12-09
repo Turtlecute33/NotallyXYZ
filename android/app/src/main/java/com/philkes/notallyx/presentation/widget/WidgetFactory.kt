@@ -1,7 +1,6 @@
 package com.philkes.notallyx.presentation.widget
 
 import android.content.res.ColorStateList
-import android.graphics.Paint
 import android.os.Build
 import android.util.TypedValue
 import android.view.View
@@ -33,6 +32,9 @@ class WidgetFactory(
 ) : RemoteViewsService.RemoteViewsFactory, KoinComponent {
 
     private var baseNote: BaseNote? = null
+
+    /** The unchecked items of a list, each with its position in [BaseNote.items]. */
+    private var uncheckedItems: List<IndexedValue<ListItem>> = emptyList()
     private var database: NotallyDatabase? = null
     private val preferences: NotallyXPreferences by inject()
 
@@ -49,7 +51,7 @@ class WidgetFactory(
         return if (copy != null) {
             when (copy.type) {
                 Type.NOTE -> 1
-                Type.LIST -> 1 + copy.items.size
+                Type.LIST -> 1 + uncheckedItems.size
             }
         } else 0
     }
@@ -57,6 +59,7 @@ class WidgetFactory(
     override fun onDataSetChanged() {
         database = NotallyDatabase.getDatabase(app).value
         baseNote = database?.getBaseNoteDao()?.get(id)
+        uncheckedItems = baseNote?.items.orEmpty().withIndex().filter { !it.value.checked }
     }
 
     override fun getViewAt(position: Int): RemoteViews {
@@ -67,7 +70,7 @@ class WidgetFactory(
             Type.NOTE -> getNoteView(copy)
             Type.LIST -> {
                 if (position > 0) {
-                    getListItemView(position - 1, copy)
+                    getListItemView(uncheckedItems[position - 1], copy)
                 } else getListHeaderView(copy)
             }
         }
@@ -90,7 +93,7 @@ class WidgetFactory(
             setOnClickFillInIntent(R.id.ChangeNote, getWidgetSelectNoteIntent(widgetId))
             setOnClickFillInIntent(R.id.LinearLayout, getWidgetOpenNoteIntent(note.type, note.id))
 
-            val (_, controlsColor) = app.extractWidgetColors(note.color, preferences)
+            val (_, controlsColor) = app.extractWidgetColors(preferences)
             setTextViewsTextColor(listOf(R.id.Title, R.id.Note), controlsColor)
             setImageViewColor(R.id.ChangeNote, controlsColor)
         }
@@ -109,14 +112,14 @@ class WidgetFactory(
             setOnClickFillInIntent(R.id.LinearLayout, openNoteWidgetIntent)
             setOnClickFillInIntent(R.id.Title, openNoteWidgetIntent)
 
-            val (_, controlsColor) = app.extractWidgetColors(list.color, preferences)
+            val (_, controlsColor) = app.extractWidgetColors(preferences)
             setTextViewsTextColor(listOf(R.id.Title), controlsColor)
             setImageViewColor(R.id.ChangeNote, controlsColor)
         }
     }
 
-    private fun getListItemView(index: Int, list: BaseNote): RemoteViews {
-        val item = list.items[index]
+    private fun getListItemView(indexedItem: IndexedValue<ListItem>, list: BaseNote): RemoteViews {
+        val (index, item) = indexedItem
         val view =
             if (item.isChild) {
                 RemoteViews(app.packageName, R.layout.widget_list_child_item)
@@ -124,10 +127,10 @@ class WidgetFactory(
                 RemoteViews(app.packageName, R.layout.widget_list_item)
             }
         return view.apply {
-            val (_, controlsColor) = app.extractWidgetColors(list.color, preferences)
+            val (_, controlsColor) = app.extractWidgetColors(preferences)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 setListItemTextView(item, R.id.CheckBox, controlsColor)
-                setCompoundButtonChecked(R.id.CheckBox, item.checked)
+                setCompoundButtonChecked(R.id.CheckBox, false)
                 val checkIntent = getWidgetCheckedChangeIntent(list.id, index)
                 setOnCheckedChangeResponse(
                     R.id.CheckBox,
@@ -140,10 +143,7 @@ class WidgetFactory(
                 )
             } else {
                 setListItemTextView(item, R.id.CheckBoxText, controlsColor)
-                setImageViewResource(
-                    R.id.CheckBox,
-                    if (item.checked) R.drawable.checkbox_fill else R.drawable.checkbox_outline,
-                )
+                setImageViewResource(R.id.CheckBox, R.drawable.checkbox_outline)
                 setOnClickFillInIntent(
                     R.id.LinearLayout,
                     getWidgetCheckedChangeIntent(list.id, index),
@@ -161,15 +161,6 @@ class WidgetFactory(
             preferences.textSizeNoteEditor.value.displayBodySize,
         )
         setTextViewText(textViewId, item.body)
-        setInt(
-            textViewId,
-            "setPaintFlags",
-            if (item.checked) {
-                Paint.STRIKE_THRU_TEXT_FLAG or Paint.ANTI_ALIAS_FLAG
-            } else {
-                Paint.ANTI_ALIAS_FLAG
-            },
-        )
         setInt(textViewId, "setTextColor", fontColor)
     }
 
