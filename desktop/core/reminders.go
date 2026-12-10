@@ -124,11 +124,12 @@ func NextReminder(n Note, from time.Time) (time.Time, bool) {
 	return best, found
 }
 
-// DueReminders are notes with a reminder notification in (after, until].
+// DueReminders are notes with a reminder notification in (after, until]. Only notes in the Notes
+// folder notify, like on Android and macOS.
 func DueReminders(notes []Note, after, until time.Time) []Note {
 	var out []Note
 	for _, n := range notes {
-		if n.Folder == FolderDeleted {
+		if n.Folder != FolderNotes {
 			continue
 		}
 		if t, ok := NextReminder(n, after); ok && !t.After(until) {

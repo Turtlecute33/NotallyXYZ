@@ -39,6 +39,9 @@ type App struct {
 
 	// Why the notes on this computer did not open at startup. A new setup deletes them.
 	startupError string
+	// True until startup has tried to open the notes. Wails runs startup next to the UI, and the
+	// key store can wait for the user to unlock it: a setup in that time would delete the notes.
+	starting bool
 
 	// Set at the first close. Then the next close or Quit does not wait for the UI.
 	quitting atomic.Bool
@@ -93,22 +96,33 @@ func (s *Settings) clean() {
 	s.PreviewItems = min(10, max(1, s.PreviewItems))
 }
 
-func NewApp(p paths) *App { return &App{paths: p} }
+// NewApp reads the settings and the config before the UI starts: the UI can call GetState at once.
+func NewApp(p paths) *App {
+	a := &App{paths: p, settings: defaultSettings(), starting: true}
+	_ = readJSON(p.settingsFile(), &a.settings)
+	a.settings.clean()
+	if err := readJSON(p.configFile(), &a.config); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Not a first start: the setup screen must warn that a new setup deletes unsynced changes.
+		a.startupError = "The app cannot read its config file: " + err.Error()
+	}
+	return a
+}
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	a.settings = defaultSettings()
-	_ = readJSON(a.paths.settingsFile(), &a.settings)
-	a.settings.clean()
-	if err := readJSON(a.paths.configFile(), &a.config); err != nil && !errors.Is(err, os.ErrNotExist) {
-		// Not a first start: the setup screen must warn that a new setup deletes unsynced changes.
+	defer func() {
 		a.mu.Lock()
-		a.startupError = "The app cannot read its config file: " + err.Error()
+		a.starting = false
 		a.mu.Unlock()
-	}
+		// The first GetState can run before open or before the error. Tell the UI to read the state again.
+		wruntime.EventsEmit(ctx, "changed")
+	}()
 	cleanStaleTemp()
 	if runtime.GOOS != "darwin" { // macOS needs an app bundle; the macOS app is separate anyway
-		a.notify = wruntime.InitializeNotifications(ctx) == nil
+		notify := wruntime.InitializeNotifications(ctx) == nil
+		a.mu.Lock()
+		a.notify = notify
+		a.mu.Unlock()
 		wruntime.OnNotificationResponse(ctx, func(r wruntime.NotificationResult) {
 			id := r.Response.ID
 			if v, ok := r.Response.UserInfo["id"].(string); ok {
@@ -141,8 +155,6 @@ func (a *App) startup(ctx context.Context) {
 		a.mu.Lock()
 		a.startupError = why
 		a.mu.Unlock()
-		// The first GetState can run before open or before the error. Tell the UI to read the state again.
-		wruntime.EventsEmit(ctx, "changed")
 	}
 }
 
@@ -174,6 +186,10 @@ func (a *App) closeLocked() {
 	if a.stop != nil {
 		close(a.stop)
 		a.stop = nil
+	}
+	if a.clipStop != nil {
+		close(a.clipStop)
+		a.clipStop = nil
 	}
 	if a.engine != nil {
 		a.engine.Stop()
@@ -236,13 +252,15 @@ type State struct {
 	DataFolder string          `json:"dataFolder"`
 
 	StartupError string `json:"startupError"`
+	Starting     bool   `json:"starting"`
 }
 
 func (a *App) GetState() State {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	st := State{Connected: a.store != nil, Server: a.config.Server, Settings: a.settings, Version: version,
-		Platform: runtime.GOOS, CanNotify: a.notify, DataFolder: a.paths.data, StartupError: a.startupError}
+		Platform: runtime.GOOS, CanNotify: a.notify, DataFolder: a.paths.data, StartupError: a.startupError,
+		Starting: a.starting}
 	if a.engine != nil {
 		st.Status = a.engine.Status()
 	}
@@ -253,8 +271,8 @@ func (a *App) GetState() State {
 func (a *App) SetSettings(s Settings) (Settings, error) {
 	s.clean()
 	a.mu.Lock()
+	defer a.mu.Unlock() // one write at a time, in the order of the calls
 	a.settings = s
-	a.mu.Unlock()
 	return s, writeJSON(a.paths.settingsFile(), s)
 }
 
@@ -296,6 +314,10 @@ func (a *App) Connect(server, keyText string) error {
 
 func (a *App) finishSetup(server string, keys core.Keys) error {
 	a.mu.Lock()
+	if a.starting {
+		a.mu.Unlock()
+		return errors.New("The app still opens the notes on this computer. Try again in a moment.")
+	}
 	a.closeLocked()
 	_ = os.RemoveAll(a.paths.cacheDir())
 	a.startupError = ""
@@ -355,7 +377,15 @@ func (a *App) SyncKey() (string, error) {
 	return store.Keys.Display(), nil
 }
 
+// SyncNow is a sync that the user started: it also tries again after a halt (Engine.SyncNow).
 func (a *App) SyncNow() {
+	if _, engine, err := a.current(); err == nil {
+		go engine.SyncNow()
+	}
+}
+
+// SyncOnFocus syncs when the window gets the focus. It does nothing while the sync is halted.
+func (a *App) SyncOnFocus() {
 	if _, engine, err := a.current(); err == nil {
 		go engine.Sync()
 	}
@@ -565,9 +595,5 @@ func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writePrivateFile(path, b)
 }

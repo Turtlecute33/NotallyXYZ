@@ -89,18 +89,24 @@ export class ListEditor {
         e.dataTransfer.setData('text/plain', '');
         e.dataTransfer.setDragImage(row, 10, 10);
       });
+      // The upper half of a row drops before it, the lower half after it.
+      const below = (e) => { const r = row.getBoundingClientRect(); return e.clientY > r.top + r.height / 2; };
       row.addEventListener('dragover', (e) => {
         if (this.dragFrom == null) return;
         e.preventDefault();
-        row.classList.add('drag-over');
+        row.classList.toggle('drag-over', !below(e));
+        row.classList.toggle('drag-below', below(e));
       });
-      row.addEventListener('dragleave', () => row.classList.remove('drag-over'));
+      row.addEventListener('dragleave', () => row.classList.remove('drag-over', 'drag-below'));
       row.addEventListener('drop', (e) => {
         e.preventDefault();
-        row.classList.remove('drag-over');
-        if (this.dragFrom == null || this.dragFrom === index) return;
-        this.items = ops.move(this.items, this.dragFrom, index);
+        row.classList.remove('drag-over', 'drag-below');
+        if (this.dragFrom == null) return;
+        const moved = ops.move(this.items, this.dragFrom, index + (below(e) ? 1 : 0));
         this.dragFrom = null;
+        // A drop that changes nothing is no edit.
+        if (moved.every((it, i) => it.uid === this.items[i].uid && it.isChild === this.items[i].isChild)) return;
+        this.items = moved;
         this.changed(true);
       });
       grip.addEventListener('dragend', () => { this.dragFrom = null; });
@@ -126,13 +132,20 @@ export class ListEditor {
       this.changed(true, prev ? { uid: prev.uid, pos: 'end' } : null);
     } else if (e.key === 'Tab') {
       e.preventDefault();
+      // The first item cannot be a child; an item that is already so is no edit.
+      if (item.isChild === !e.shiftKey || (index === 0 && !e.shiftKey)) return;
       this.items = ops.setChild(this.items, index, !e.shiftKey);
       this.changed(true, { uid: item.uid, pos: text.selectionStart });
-    } else if ((e.key === 'ArrowUp' && text.selectionStart === 0) || (e.key === 'ArrowDown' && text.selectionEnd === text.value.length)) {
+    } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey &&
+      text.selectionStart === text.selectionEnd && text.selectionStart === (e.key === 'ArrowUp' ? 0 : text.value.length)) {
+      // At the start or end of an item, the arrow goes to the next item. Shift keeps the selection.
       const next = this.items[index + (e.key === 'ArrowUp' ? -1 : 1)];
-      if (next) {
+      const t = next && this.el.querySelector(`[data-uid="${next.uid}"] textarea`);
+      if (t) {
         e.preventDefault();
-        this.render({ uid: next.uid, pos: e.key === 'ArrowUp' ? 'end' : 0 });
+        t.focus();
+        const pos = e.key === 'ArrowUp' ? t.value.length : 0;
+        t.setSelectionRange(pos, pos);
       }
     }
   }
@@ -152,7 +165,8 @@ export class ListEditor {
     this.changed(true, { uid: this.items[at].uid, pos: 'end' });
   }
 
-  add() {
+  // quiet: an empty item to type into, which is no edit of the note (an empty list that opens).
+  add(quiet = false) {
     // New items go above the checked ones when they are sorted to the bottom.
     let after = this.items.length - 1;
     if (this.autoSort) {
@@ -161,7 +175,8 @@ export class ListEditor {
     }
     const item = ops.newItem('', false);
     this.items.splice(after + 1, 0, item);
-    this.changed(true, { uid: item.uid, pos: 0 });
+    if (quiet) this.render({ uid: item.uid, pos: 0 });
+    else this.changed(true, { uid: item.uid, pos: 0 });
   }
 
   async deleteChecked() {

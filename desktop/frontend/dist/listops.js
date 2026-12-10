@@ -96,14 +96,20 @@ export function deleteChecked(items) {
   return out;
 }
 
-// Moves a whole group (parent with children) or a single child to `destination`.
+// Moves a whole group (parent with children) or a single child to `destination`: the gap before
+// item `destination` (items.length: after the last item).
 export function move(items, source, destination) {
   const moving = [source];
-  if (!items[source].isChild) moving.push(...childIndices(items, source));
+  const group = !items[source].isChild;
+  if (group) moving.push(...childIndices(items, source));
   const block = moving.map((i) => items[i]);
   const before = moving.filter((i) => i < destination).length;
   const rest = items.filter((_, i) => !moving.includes(i));
-  const target = Math.min(Math.max(0, destination - before), rest.length);
+  let target = Math.min(Math.max(0, destination - before), rest.length);
+  // A group does not go between the children of another group: they would become its children.
+  // It goes to the edge of that group in the direction of the drag.
+  if (group && destination > source) while (target < rest.length && rest[target].isChild) target++;
+  else if (group) while (target > 0 && rest[target]?.isChild) target--;
   rest.splice(target, 0, ...block);
   if (rest.length) rest[0] = { ...rest[0], isChild: false };
   return rest;

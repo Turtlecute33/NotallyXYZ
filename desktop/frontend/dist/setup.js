@@ -4,6 +4,14 @@ import { copySecret, dialog, h, segmented, toast, errText } from './ui.js';
 const api = () => window.go.main.App;
 
 export function showSetup(root, app, done) {
+  const logo = h('div', { class: 'logo' }, h('img', { src: 'icon.png', alt: '' }), h('h2', { style: 'margin:0', text: 'NotallyXYZ' }));
+  if (app.state.starting) {
+    // Go still reads the sync key (the key store can ask to unlock it) and opens the notes. A setup
+    // now would delete them. Go sends "changed" when it is done.
+    root.appendChild(h('div', { class: 'setup' }, h('div', { class: 'dialog' }, logo,
+      h('p', { class: 'muted', text: 'Opening the notes on this computer…' }))));
+    return;
+  }
   let mode = 'connect';
   const server = h('input', { class: 'input', id: 'server', placeholder: 'https://notes.example.com', value: app.state.server || '',
     spellcheck: false, autofocus: true });
@@ -65,7 +73,7 @@ export function showSetup(root, app, done) {
   draw();
   root.appendChild(h('div', { class: 'setup' },
     h('div', { class: 'dialog' },
-      h('div', { class: 'logo' }, h('img', { src: 'icon.png', alt: '' }), h('h2', { style: 'margin:0', text: 'NotallyXYZ' })),
+      logo,
       h('p', { class: 'muted', text: 'Notes with end-to-end encrypted sync to your own server. The server stores only ciphertext.' }),
       app.state.startupError ? h('p', { class: 'error-text', role: 'alert',
         text: app.state.startupError + ' Connecting again deletes changes on this computer that are not synced yet.' }) : null,

@@ -139,6 +139,105 @@ func TestPayloadNumbersWithFraction(t *testing.T) {
 	}
 }
 
+// A null unknown key is the same as a missing key, and a color that is not valid is DEFAULT,
+// like on Android.
+func TestPayloadNullExtraAndBadColor(t *testing.T) {
+	n, ok := DecodeNote("00112233445566778899aabbccddeeff", []byte(`{"color":"red","gone":null,"kept":1}`))
+	if !ok || n.Color != ColorDefault || string(n.Extra) != `{"kept":1}` {
+		t.Fatalf("note: %q %s", n.Color, n.Extra)
+	}
+	for color, want := range map[string]string{"#FAAFA9": "#FAAFA9", "#80faafa9": "#80faafa9", "#FAAFA": "DEFAULT", "#GGGGGG": "DEFAULT"} {
+		if n, _ := DecodeNote("00112233445566778899aabbccddeeff", []byte(`{"color":"`+color+`"}`)); n.Color != want {
+			t.Fatalf("%s: %s", color, n.Color)
+		}
+	}
+}
+
+// Unknown keys merge one by one: each side keeps the keys that it changed.
+func TestMergeExtraPerKey(t *testing.T) {
+	base := NewNote(TypeNote)
+	base.Extra = json.RawMessage(`{"a":1,"b":1,"c":1}`)
+	local, remote := base, base
+	local.Extra = json.RawMessage(`{"a":2,"b":1,"c":1}`)
+	remote.Extra = json.RawMessage(`{"a":1,"b":3,"d":4}`)
+	if got := string(Merge(&base, local, remote).Note.Extra); got != `{"a":2,"b":3,"d":4}` {
+		t.Fatalf("extra: %s", got)
+	}
+}
+
+// A copy that the UI opens at once has no null lists.
+func TestDuplicateIsNormalized(t *testing.T) {
+	store, err := OpenNoteStore(t.TempDir(), GenerateKeys())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	note := NewNote(TypeNote)
+	note.Title, note.Reminders = "Plan", []Reminder{{ID: 1, DateTime: 5}}
+	_ = store.Save(note)
+	c, err := store.Duplicate(note.ID)
+	if err != nil || c.Reminders == nil || len(c.Reminders) != 0 || c.Title != "Plan (Copy)" {
+		t.Fatalf("copy: %+v %v", c, err)
+	}
+	if enc, _ := json.Marshal(c); strings.Contains(string(enc), "null") {
+		t.Fatalf("null in copy: %s", enc)
+	}
+}
+
+// Notes that do not open with the key are not shown as an empty store: the open fails.
+func TestOpenWithOtherKeyFails(t *testing.T) {
+	dir, keys := t.TempDir(), GenerateKeys()
+	store, err := OpenNoteStore(dir, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := NewNote(TypeNote)
+	note.Title = "x"
+	_ = store.Save(note)
+	store.Close()
+	if s, err := OpenNoteStore(dir, GenerateKeys()); err == nil {
+		s.Close()
+		t.Fatal("opened with another key")
+	}
+	s, err := OpenNoteStore(dir, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, ok := s.Note(note.ID); !ok {
+		t.Fatal("note lost")
+	}
+}
+
+// A blob file that a power loss cut is missing: it is downloaded again and not uploaded.
+func TestShortBlobFileIsMissing(t *testing.T) {
+	store, err := OpenLocalStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	_ = os.WriteFile(store.BlobPath("a"), nil, 0o600)
+	_ = os.WriteFile(store.BlobPath("b"), make([]byte, seal.SealedSize(0)), 0o600)
+	if store.HasBlob("a") || !store.HasBlob("b") || store.HasBlob("c") {
+		t.Fatal("HasBlob")
+	}
+}
+
+// Reminders notify only for notes in the Notes folder, like on Android and macOS.
+func TestDueRemindersOnlyInNotes(t *testing.T) {
+	now := time.Now()
+	var notes []Note
+	for _, folder := range []string{FolderNotes, FolderArchived, FolderDeleted} {
+		n := NewNote(TypeNote)
+		n.Folder, n.Reminders = folder, []Reminder{{ID: 1, DateTime: now.UnixMilli()}}
+		notes = append(notes, n)
+	}
+	due := DueReminders(notes, now.Add(-time.Minute), now.Add(time.Minute))
+	if len(due) != 1 || due[0].Folder != FolderNotes {
+		t.Fatalf("due: %+v", due)
+	}
+}
+
 func TestMerge(t *testing.T) {
 	base := NewNote(TypeNote)
 	base.Title, base.Body, base.Labels = "T", "base", []string{"A"}

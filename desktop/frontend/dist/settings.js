@@ -4,16 +4,20 @@ import { confirm, copySecret, dialog, h, iconButton, segmented, toast, toggle, e
 const api = () => window.go.main.App;
 
 export function showSettings(main, app, onClose) {
-  main.querySelector('.settings')?.remove();
+  main.querySelector('.settings')?.unmount();
   const page = h('div', { class: 'settings-page' });
   const el = h('div', { class: 'settings', role: 'region', 'aria-label': 'Settings' },
     h('div', { class: 'editor-bar' }, iconButton('back', 'Back', close), h('h1', { style: 'font-size:20px;margin:0 8px', text: 'Settings' })),
     page);
   const onKey = (e) => { if (e.key === 'Escape' && !document.querySelector('.scrim, .menu')) close(); };
   document.addEventListener('keydown', onKey);
-  function close() {
+  // Removes the page and its key listener, also when the app closes it (another view, a note that opens).
+  el.unmount = () => {
     document.removeEventListener('keydown', onKey);
     el.remove();
+  };
+  function close() {
+    el.unmount();
     onClose();
   }
   main.appendChild(el);
@@ -110,7 +114,8 @@ export function showSettings(main, app, onClose) {
       : n < 0 ? 'Changes on this computer that are not synced yet are deleted.' : 'Your notes stay on the server and on your other devices.';
     if (!(await confirm('Disconnect this device?', `The sync key and the local cache are removed from this device. ${lost} Keep your sync key to connect again.`,
       n > 0 ? `Delete ${n} unsynced ${n === 1 ? 'change' : 'changes'}` : 'Disconnect'))) return;
-    await api().Disconnect();
+    // Disconnect can fail after it closed the store (a file in use): show the state of Go anyway.
+    try { await api().Disconnect(); } catch (e) { toast(errText(e)); }
     close();
     await app.refresh();
   }

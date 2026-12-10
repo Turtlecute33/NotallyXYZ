@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -24,6 +25,7 @@ type Engine struct {
 
 	mu        sync.Mutex
 	runMu     sync.Mutex // one runOnce at a time
+	emitMu    sync.Mutex // one status event at a time, so that the UI gets the newest status last
 	status    SyncStatus
 	running   bool
 	again     bool
@@ -34,6 +36,10 @@ type Engine struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+	// halted: the server refused this device (401, or 409 cursor_ahead). No sync starts by itself
+	// and the live poll waits, until a sync that the user starts gets past it (PROTOCOL.md §6).
+	halted bool
+	resume chan struct{} // closed when halted ends
 
 	// OnStatus runs after the status changed.
 	OnStatus func(SyncStatus)
@@ -58,11 +64,42 @@ func (e *Engine) Status() SyncStatus {
 func (e *Engine) setStatus(fn func(*SyncStatus)) {
 	e.mu.Lock()
 	fn(&e.status)
-	st := e.status
 	e.mu.Unlock()
+	e.emitStatus()
+}
+
+// emitStatus sends the current status. Two runs can send at the same time: the lock makes the
+// last event hold the newest status.
+func (e *Engine) emitStatus() {
+	e.emitMu.Lock()
+	defer e.emitMu.Unlock()
 	if e.OnStatus != nil {
-		e.OnStatus(st)
+		e.OnStatus(e.Status())
 	}
+}
+
+// isHalt: after these errors the client stops syncing and shows the error (PROTOCOL.md §6–7).
+func isHalt(err error) bool { return errors.Is(err, ErrCursorAhead) || errors.Is(err, ErrUnauthorized) }
+
+// halt and unhalt change the halted state. The caller holds e.mu.
+func (e *Engine) halt() {
+	if !e.halted {
+		e.halted, e.resume = true, make(chan struct{})
+	}
+}
+
+func (e *Engine) unhalt() {
+	if e.halted {
+		e.halted = false
+		close(e.resume)
+	}
+}
+
+// Halted reports whether the sync stopped after the server refused this device.
+func (e *Engine) Halted() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.halted
 }
 
 // Stop cancels all network work and waits for it.
@@ -89,15 +126,21 @@ func (e *Engine) Schedule(after time.Duration) {
 	e.scheduled = time.AfterFunc(after, func() { e.Sync() })
 }
 
-// Sync runs one sync; a call during a sync runs it again afterwards.
-func (e *Engine) Sync() {
+// Sync runs one sync; a call during a sync runs it again afterwards. It does nothing while the
+// sync is halted.
+func (e *Engine) Sync() { e.sync(false) }
+
+// SyncNow is a sync that the user started. It runs also while the sync is halted.
+func (e *Engine) SyncNow() { e.sync(true) }
+
+func (e *Engine) sync(manual bool) {
 	e.mu.Lock()
-	if e.running {
-		e.again = true
+	if e.ctx.Err() != nil || (e.halted && !manual) {
 		e.mu.Unlock()
 		return
 	}
-	if e.ctx.Err() != nil {
+	if e.running {
+		e.again = true
 		e.mu.Unlock()
 		return
 	}
@@ -106,46 +149,50 @@ func (e *Engine) Sync() {
 	e.mu.Unlock()
 	defer e.wg.Done()
 	e.setStatus(func(s *SyncStatus) { s.Syncing = true })
-	var done bool
-	var err error
 	for {
 		e.runMu.Lock()
-		done, err = e.runOnce(e.ctx)
+		done, err := e.runOnce(e.ctx)
 		e.runMu.Unlock()
 		canceled := errors.Is(err, context.Canceled)
-		if !canceled {
-			e.setStatus(func(s *SyncStatus) {
-				if err != nil {
-					s.Error = errorText(err)
-				} else {
-					s.Error, s.LastSync = "", Now()
-				}
-			})
-		}
+		halt := isHalt(err)
 		e.mu.Lock()
-		again := e.again && !canceled
+		if !canceled {
+			if err != nil {
+				e.status.Error = errorText(err)
+			} else {
+				e.status.Error, e.status.LastSync = "", Now()
+			}
+		}
+		again := e.again && !canceled && !halt
 		e.again = false
+		retry := time.Duration(0)
 		if !again {
-			// In the same locked section as the check: a Sync call after it starts a new run.
+			if halt {
+				e.halt()
+			} else if !canceled {
+				e.unhalt()
+			}
+			// After a failure, or with changes left after conflicts, try again: 5 s, doubling to 5 min.
+			// Not after a halt: only the user starts the next sync.
+			if (err == nil && done) || halt {
+				e.retry = 0
+			} else {
+				e.retry = min(max(2*e.retry, 5*time.Second), 5*time.Minute)
+			}
+			retry = e.retry
+			e.status.Syncing = false
+			// In the same locked section as the check: a Sync call after it starts a new run, and
+			// the status and the retry of this run do not change that run.
 			e.running = false
 		}
 		e.mu.Unlock()
+		e.emitStatus()
 		if !again {
-			break
+			if retry > 0 {
+				e.Schedule(retry)
+			}
+			return
 		}
-	}
-	// After a failure, or with changes left after conflicts, try again: 5 s, doubling to 5 min.
-	e.mu.Lock()
-	if err == nil && done {
-		e.retry = 0
-	} else {
-		e.retry = min(max(2*e.retry, 5*time.Second), 5*time.Minute)
-	}
-	retry := e.retry
-	e.mu.Unlock()
-	e.setStatus(func(s *SyncStatus) { s.Syncing = false })
-	if retry > 0 {
-		e.Schedule(retry)
 	}
 }
 
@@ -155,6 +202,8 @@ func errorText(err error) string {
 	var u *url.Error
 	var cert *tls.CertificateVerificationError
 	switch {
+	case isHalt(err):
+		return err.Error() + " Sync stopped. Click Sync now to try again."
 	case errors.As(err, &cert):
 		return "The certificate of the server is not valid."
 	case errors.As(err, &u):
@@ -190,8 +239,12 @@ func (e *Engine) runOnce(ctx context.Context) (done bool, err error) {
 		}
 	}
 	e.downloadMissingBlobs(ctx)
-	referenced := e.store.ReferencedBlobIDs()
-	if err := e.store.local.Update(func(tx *Tx) error { return tx.PruneBlobs(referenced) }); err != nil {
+	// Under the store lock: a save in between could use a blob again that the prune removes.
+	e.store.mu.Lock()
+	referenced := e.store.referencedLocked()
+	err = e.store.local.Update(func(tx *Tx) error { return tx.PruneBlobs(referenced) })
+	e.store.mu.Unlock()
+	if err != nil {
 		return false, err
 	}
 	// Blobs that the server lost are uploaded again: once after an app start, then once a day.
@@ -301,6 +354,7 @@ func (e *Engine) push(ctx context.Context) (bool, error) {
 		e.store.mu.Lock()
 		defer e.store.mu.Unlock()
 		return e.store.local.Update(func(tx *Tx) error {
+			var seqs []int64
 			for _, res := range results {
 				for _, r := range sent {
 					if r.Kind != res.Kind || r.ID != res.ID {
@@ -310,10 +364,25 @@ func (e *Engine) push(ctx context.Context) (bool, error) {
 						conflict = true
 					} else if err := tx.MarkPushed(r.Kind, r.ID, res.Seq, r.Dirty, r.Sealed); err != nil {
 						return err
+					} else {
+						seqs = append(seqs, res.Seq)
 					}
 				}
 			}
-			return nil
+			// The server gives each write the next seq. If these follow the cursor without a gap, no
+			// other device wrote in between: the cursor skips this push, and the next pull and the
+			// live poll do not get it back.
+			cursor := tx.Cursor()
+			slices.Sort(seqs)
+			if len(seqs) == 0 || len(seqs) != len(sent) {
+				return nil
+			}
+			for i, s := range seqs {
+				if s != cursor+1+int64(i) {
+					return nil
+				}
+			}
+			return tx.SetCursor(cursor + int64(len(seqs)))
 		})
 	}
 	for _, r := range dirty {
@@ -423,6 +492,9 @@ func (e *Engine) uploadMissing(ctx context.Context, ids []string) error {
 func (e *Engine) downloadMissingBlobs(ctx context.Context) {
 	downloaded := false
 	for id := range e.store.ReferencedBlobIDs() {
+		if ctx.Err() != nil {
+			break
+		}
 		if e.store.local.HasBlob(id) {
 			continue
 		}
@@ -462,14 +534,41 @@ func (e *Engine) StartLive() {
 		defer e.wg.Done()
 		delay := 5 * time.Second
 		for ctx.Err() == nil {
+			// While the sync is halted, no request goes to the server.
+			e.mu.Lock()
+			halted, resume := e.halted, e.resume
+			e.mu.Unlock()
+			if halted {
+				select {
+				case <-ctx.Done():
+					return
+				case <-resume:
+				}
+				delay = 5 * time.Second
+				continue
+			}
 			cursor := e.cursor()
 			page, err := e.API.Changes(ctx, cursor, 1, 25)
+			if isHalt(err) {
+				e.mu.Lock()
+				e.halt()
+				e.status.Error = errorText(err)
+				e.mu.Unlock()
+				e.emitStatus()
+				continue
+			}
 			progress := err == nil
 			if progress && len(page.Changes) > 0 {
-				e.Sync()
-				// Sync returns at once while another sync runs: wait for that one.
+				// A sync that runs can apply the change, or the change is its own push coming back.
+				// Wait for it, then sync only if the cursor is still before the change.
 				e.runMu.Lock()
 				e.runMu.Unlock()
+				if e.cursor() < page.Seq {
+					e.Sync()
+					// Sync returns at once while another sync runs: wait for that one.
+					e.runMu.Lock()
+					e.runMu.Unlock()
+				}
 				progress = e.cursor() != cursor
 			}
 			if progress {
@@ -487,10 +586,21 @@ func (e *Engine) StartLive() {
 	}()
 }
 
+var errNotAllKnown = errors.New("Clean up cannot run now: a note on this computer waits for a change from another device. Close all notes and try again.")
+
 // RemoveUnusedServerBlobs deletes server blobs that no note references and that are older
 // than 24 hours, only after a full sync with nothing pending (PROTOCOL.md §6, Blobs).
 func (e *Engine) RemoveUnusedServerBlobs() (int, error) {
+	// Like Sync: Stop waits for it, and it does not start after Stop (the store closes).
+	e.mu.Lock()
 	ctx := e.ctx
+	if ctx.Err() != nil {
+		e.mu.Unlock()
+		return 0, ctx.Err()
+	}
+	e.wg.Add(1)
+	e.mu.Unlock()
+	defer e.wg.Done()
 	e.runMu.Lock()
 	defer e.runMu.Unlock()
 	if _, err := e.runOnce(ctx); err != nil {
@@ -499,12 +609,18 @@ func (e *Engine) RemoveUnusedServerBlobs() (int, error) {
 	if e.hasDirty() {
 		return 0, nil
 	}
+	// A held-back remote version, or a note that does not open here, can use a blob that no note
+	// in memory uses.
+	if len(e.store.heldBack()) > 0 || e.store.hasUnreadableNotes() {
+		return 0, errNotAllKnown
+	}
 	referenced := e.store.ReferencedBlobIDs()
-	cutoff := time.Now().Unix() - 24*3600
-	blobs, err := e.API.ListBlobs(ctx)
+	blobs, now, err := e.API.ListBlobs(ctx)
 	if err != nil {
 		return 0, err
 	}
+	// The age counts on the server clock: the clock of this computer can be wrong.
+	cutoff := now.Unix() - 24*3600
 	removed := 0
 	for _, b := range blobs {
 		if !referenced[b.ID] && b.Created < cutoff {

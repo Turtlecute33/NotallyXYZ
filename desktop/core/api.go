@@ -131,38 +131,48 @@ func check(resp *http.Response) error {
 }
 
 func (a *API) do(ctx context.Context, method, path string, query url.Values, in, out any, timeout time.Duration) error {
+	_, err := a.send(ctx, method, path, query, in, out, timeout)
+	return err
+}
+
+// send is do that also returns the response header.
+func (a *API) send(ctx context.Context, method, path string, query url.Values, in, out any, timeout time.Duration) (http.Header, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		body = bytes.NewReader(b)
 	}
 	req, err := a.request(ctx, method, path, query, body)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// The rest of a small body is read, so that the connection can be used again.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+	}()
 	if err := check(resp); err != nil {
-		return err
+		return resp.Header, err
 	}
 	if out == nil {
-		return nil
+		return resp.Header, nil
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out); err != nil {
-		return errors.New("Unexpected server response.")
+		return resp.Header, errors.New("Unexpected server response.")
 	}
-	return nil
+	return resp.Header, nil
 }
 
 const shortTimeout = 90 * time.Second
@@ -267,6 +277,9 @@ func (a *API) GetBlob(ctx context.Context, id, target string, verify func(path s
 	if err == nil && n > maxBlobDownload {
 		err = errors.New("blob too large")
 	}
+	if err == nil {
+		err = tmp.Sync() // on disk before the rename: a power loss must not leave an empty blob
+	}
 	if err != nil {
 		tmp.Close()
 		return err
@@ -280,11 +293,18 @@ func (a *API) GetBlob(ctx context.Context, id, target string, verify func(path s
 	return os.Rename(tmp.Name(), target)
 }
 
-func (a *API) ListBlobs(ctx context.Context) ([]BlobInfo, error) {
+// ListBlobs returns the blobs and the time of the server (its Date header), or the time of this
+// computer if the header is missing or not valid.
+func (a *API) ListBlobs(ctx context.Context) ([]BlobInfo, time.Time, error) {
 	var out struct {
 		Blobs []BlobInfo `json:"blobs"`
 	}
-	return out.Blobs, a.do(ctx, "GET", "v1/blobs", nil, nil, &out, shortTimeout)
+	h, err := a.send(ctx, "GET", "v1/blobs", nil, nil, &out, shortTimeout)
+	now, perr := http.ParseTime(h.Get("Date"))
+	if perr != nil {
+		now = time.Now()
+	}
+	return out.Blobs, now, err
 }
 
 func (a *API) DeleteBlob(ctx context.Context, id string) error {

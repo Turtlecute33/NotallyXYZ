@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -109,12 +108,18 @@ func (a *App) OpenAttachment(localName, originalName string) error {
 		return err
 	}
 	name := safeName(originalName, localName)
-	if !openable[strings.ToLower(filepath.Ext(name))] {
+	ext := strings.ToLower(filepath.Ext(name))
+	if !openable[ext] {
 		return a.SaveAttachment(localName, originalName)
 	}
 	data, err := store.AttachmentData(localName)
 	if err != nil {
 		return errors.New("The attachment is not downloaded yet.")
+	}
+	// Linux finds the type also from the content: a .txt file with HTML in it would open in the
+	// browser. Such a file can only be saved.
+	if ext == ".txt" && !strings.HasPrefix(http.DetectContentType(data), "text/plain") {
+		return a.SaveAttachment(localName, originalName)
 	}
 	a.mu.Lock()
 	if a.tempDir == "" {
@@ -134,20 +139,7 @@ func (a *App) OpenAttachment(localName, originalName string) error {
 		return err
 	}
 	markFromInternet(path)
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", path)
-	case "darwin":
-		cmd = exec.Command("open", path)
-	default:
-		cmd = exec.Command("xdg-open", path)
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	go cmd.Wait()
-	return nil
+	return openWithDefaultApp(path)
 }
 
 func (a *App) SaveAttachment(localName, originalName string) error {

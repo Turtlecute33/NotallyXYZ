@@ -59,8 +59,11 @@ const keyringService, keyringUser = "NotallyXYZ", "sync-key"
 
 func saveKey(p paths, key string) (inFile bool, err error) {
 	if !p.keyFileOnly && keyring.Set(keyringService, keyringUser, key) == nil {
-		_ = os.Remove(p.keyFile())
-		return false, nil
+		err := os.Remove(p.keyFile())
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		// loadKey reads the file first: it must not keep an older key.
 	}
 	if err := os.MkdirAll(p.config, 0o700); err != nil {
 		return true, err
@@ -68,15 +71,17 @@ func saveKey(p paths, key string) (inFile bool, err error) {
 	return true, writeKeyFile(p.keyFile(), key)
 }
 
-// writeKeyFile replaces the key file in one step, so that a crash cannot leave a cut key.
+func writeKeyFile(path, key string) error { return writePrivateFile(path, []byte(key+"\n")) }
+
+// writePrivateFile replaces a file in one step, so that a crash cannot leave a cut file.
 // CreateTemp makes the new file with mode 0600, also if the old file had a wider mode.
-func writeKeyFile(path, key string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".sync-key-*")
+func writePrivateFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(key + "\n"); err != nil {
+	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -102,17 +107,18 @@ func moveKeyToKeyring(p paths, key string) bool {
 	return os.Remove(p.keyFile()) == nil
 }
 
+// loadKey reads the key file first. The file exists only when the key store did not work at
+// setup, and then the key store can still hold the key of an older setup that it could not delete.
 func loadKey(p paths) (key string, inFile bool, err error) {
+	if b, err := os.ReadFile(p.keyFile()); err == nil {
+		return strings.TrimSpace(string(b)), true, nil
+	}
 	if !p.keyFileOnly {
 		if key, err := keyring.Get(keyringService, keyringUser); err == nil {
 			return key, false, nil
 		}
 	}
-	b, err := os.ReadFile(p.keyFile())
-	if err != nil {
-		return "", false, errors.New("no sync key")
-	}
-	return strings.TrimSpace(string(b)), true, nil
+	return "", false, errors.New("no sync key")
 }
 
 func deleteKey(p paths) {

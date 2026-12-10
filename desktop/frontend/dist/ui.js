@@ -87,16 +87,18 @@ export function menu(x, y, items) {
   el.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
   const away = (e) => { if (!el.contains(e.target)) closeMenu(); };
   const key = (e) => { if (e.key === 'Escape') { e.stopPropagation(); closeMenu(); } };
-  setTimeout(() => {
+  // After the event that opens the menu. A menu that closes before must not add them later.
+  const timer = setTimeout(() => {
     document.addEventListener('mousedown', away, true);
     document.addEventListener('keydown', key, true);
   });
-  openMenu = { el, away, key, prev };
+  openMenu = { el, away, key, prev, timer };
   el.querySelector('button')?.focus();
 }
 
 export function closeMenu() {
   if (!openMenu) return;
+  clearTimeout(openMenu.timer);
   openMenu.el.remove();
   document.removeEventListener('mousedown', openMenu.away, true);
   document.removeEventListener('keydown', openMenu.key, true);
@@ -105,14 +107,22 @@ export function closeMenu() {
   prev?.focus?.();
 }
 
-// Copies the sync key, and empties the clipboard after 60 s if it still holds the key.
-export function copySecret(text) {
+// Copies the sync key, and empties the clipboard after 60 s if it still holds the key. On Windows,
+// Go copies it: also out of the clipboard history and the cloud clipboard.
+export async function copySecret(text) {
   const rt = window.runtime;
-  rt.ClipboardSetText(text);
+  try {
+    if (!(await window.go.main.App.CopySecret(text))) {
+      await rt.ClipboardSetText(text);
+      setTimeout(async () => {
+        try { if ((await rt.ClipboardGetText()) === text) await rt.ClipboardSetText(''); } catch { /* no clipboard access */ }
+      }, 60e3);
+    }
+  } catch (e) {
+    toast(errText(e));
+    return;
+  }
   toast('Sync key copied. The clipboard is emptied in 60 seconds.');
-  setTimeout(async () => {
-    try { if ((await rt.ClipboardGetText()) === text) await rt.ClipboardSetText(''); } catch { /* no clipboard access */ }
-  }, 60e3);
 }
 
 let toastBox = null;
@@ -173,12 +183,13 @@ export function rgba(value) {
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255, ((n >>> 24) & 255) / 255];
 }
 
-// Relative luminance > 0.5 means dark text, like isLightColor() on Android.
+// WCAG relative luminance > 0.179 means dark text, like isLightColor() on Android: at about 0.179
+// dark and light text have the same contrast.
 export function isLight(value) {
   const c = rgba(value);
   if (!c) return true;
   const lin = (x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
-  return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]) > 0.5;
+  return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]) > 0.179;
 }
 
 export function applyColor(el, value) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -477,8 +479,208 @@ func TestCursorAhead(t *testing.T) {
 	a := newDevice(t, server, keys)
 	_ = a.store.local.Update(func(tx *Tx) error { return tx.SetCursor(1000) })
 	a.engine.Sync()
-	if st := a.engine.Status(); st.Error != ErrCursorAhead.Error() {
+	if st := a.engine.Status(); !strings.HasPrefix(st.Error, ErrCursorAhead.Error()) || !a.engine.Halted() {
 		t.Fatalf("status: %+v", st)
+	}
+	// Halted: a sync that starts by itself does nothing, also when it could work now.
+	_ = a.store.local.Update(func(tx *Tx) error { return tx.SetCursor(0) })
+	a.engine.Sync()
+	if st := a.engine.Status(); st.Error == "" || st.LastSync != 0 {
+		t.Fatalf("halted sync ran: %+v", st)
+	}
+	// A sync that the user starts runs, and ends the halt.
+	a.engine.SyncNow()
+	if st := a.engine.Status(); st.Error != "" || a.engine.Halted() {
+		t.Fatalf("manual sync: %+v", st)
+	}
+}
+
+// An unknown sync key (401) halts the sync, and no retry is scheduled.
+func TestUnauthorizedHalts(t *testing.T) {
+	server := testServer(t)
+	a := newDevice(t, server, GenerateKeys()) // no account for this key
+	a.engine.Sync()
+	if st := a.engine.Status(); !strings.HasPrefix(st.Error, ErrUnauthorized.Error()) || !a.engine.Halted() {
+		t.Fatalf("status: %+v", st)
+	}
+	a.engine.mu.Lock()
+	retry := a.engine.retry
+	a.engine.mu.Unlock()
+	if retry != 0 {
+		t.Fatalf("retry scheduled: %v", retry)
+	}
+}
+
+// A push that the server writes right after the cursor moves the cursor: the pull and the live
+// poll do not get it back. A write of another device in between keeps the cursor, so that it
+// is pulled.
+func TestPushMovesCursorOnlyWithoutGap(t *testing.T) {
+	server, keys := account(t)
+	a, b := newDevice(t, server, keys), newDevice(t, server, keys)
+	ctx, api := context.Background(), NewAPI(server, keys)
+	note := NewNote(TypeNote)
+	note.Title = "A"
+	_ = a.store.Save(note)
+	a.sync(t)
+	info, err := api.AccountInfo(ctx)
+	if err != nil || a.engine.cursor() != info["seq"] {
+		t.Fatalf("cursor %d, server seq %v %v", a.engine.cursor(), info["seq"], err)
+	}
+
+	other := NewNote(TypeNote)
+	other.Title = "B"
+	_ = b.store.Save(other)
+	b.sync(t)
+	edited := note
+	edited.Body = "edit"
+	_ = a.store.Save(edited)
+	before := a.engine.cursor()
+	if _, err := a.engine.push(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if a.engine.cursor() != before {
+		t.Fatalf("cursor skipped the change of B: %d -> %d", before, a.engine.cursor())
+	}
+	a.sync(t)
+	if _, ok := a.store.Note(other.ID); !ok {
+		t.Fatal("the note of B did not arrive")
+	}
+}
+
+// The live poll wakes for the own push too: it starts no second sync for it, but it does for a
+// change of another device.
+func TestLivePollSkipsOwnPush(t *testing.T) {
+	server, keys := account(t)
+	a, b := newDevice(t, server, keys), newDevice(t, server, keys)
+	var mu sync.Mutex
+	runs := 0
+	a.engine.OnStatus = func(st SyncStatus) {
+		mu.Lock()
+		defer mu.Unlock()
+		if st.Syncing {
+			runs++
+		}
+	}
+	count := func() int { mu.Lock(); defer mu.Unlock(); return runs }
+	a.engine.StartLive()
+	time.Sleep(300 * time.Millisecond) // the poll waits on the server
+	note := NewNote(TypeNote)
+	note.Title = "A"
+	_ = a.store.Save(note)
+	a.sync(t)
+	time.Sleep(time.Second)
+	if n := count(); n != 1 {
+		t.Fatalf("syncs after own push: %d", n)
+	}
+	other := NewNote(TypeNote)
+	other.Title = "B"
+	_ = b.store.Save(other)
+	b.sync(t)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if _, ok := a.store.Note(other.ID); ok {
+			return
+		}
+	}
+	t.Fatal("the live poll did not get the note of B")
+}
+
+// Clean up does not run while a remote version waits for an open editor: that version can use
+// a blob that no note in memory uses.
+func TestCleanUpWaitsForHeldBackVersion(t *testing.T) {
+	server, keys := account(t)
+	a, b := newDevice(t, server, keys), newDevice(t, server, keys)
+	note := NewNote(TypeNote)
+	note.Title = "Draft"
+	_ = a.store.Save(note)
+	a.sync(t)
+	b.sync(t)
+	b.store.EditorOpened(note.ID)
+	edited := note
+	edited.Body = "remote edit"
+	_ = a.store.Save(edited)
+	a.sync(t)
+	b.sync(t)
+	if n, err := b.engine.RemoveUnusedServerBlobs(); !errors.Is(err, errNotAllKnown) || n != 0 {
+		t.Fatalf("clean up with a held-back version: %d %v", n, err)
+	}
+	b.store.EditorClosed(note.ID)
+	if _, err := b.engine.RemoveUnusedServerBlobs(); err != nil {
+		t.Fatalf("clean up after close: %v", err)
+	}
+}
+
+// The age of server blobs counts on the server clock (Date header), not on this computer.
+func TestListBlobsUsesServerTime(t *testing.T) {
+	date := time.Date(2020, 5, 1, 12, 0, 0, 0, time.UTC)
+	header := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if header {
+			w.Header().Set("Date", date.Format(http.TimeFormat))
+		} else {
+			w.Header()["Date"] = nil
+		}
+		_, _ = w.Write([]byte(`{"blobs":[{"id":"x","size":1,"created":5}]}`))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	api := NewAPI(u, GenerateKeys())
+	blobs, now, err := api.ListBlobs(context.Background())
+	if err != nil || len(blobs) != 1 || !now.Equal(date) {
+		t.Fatalf("with Date: %v %v %v", blobs, now, err)
+	}
+	header = false
+	if _, now, err = api.ListBlobs(context.Background()); err != nil || time.Since(now) > time.Minute {
+		t.Fatalf("without Date: %v %v", now, err)
+	}
+}
+
+// A local note that is open in an editor is not linked to a remote note at the first pull: the
+// editor would save it again under its old id.
+func TestFirstPullSkipsOpenNote(t *testing.T) {
+	server, keys := account(t)
+	a, b := newDevice(t, server, keys), newDevice(t, server, keys)
+	n := NewNote(TypeNote)
+	n.Title, n.Body = "Same", "text"
+	_ = a.store.Save(n)
+	a.sync(t)
+	twin := NewNote(TypeNote)
+	twin.Title, twin.Body = "Same", "text"
+	_ = b.store.Save(twin)
+	b.store.EditorOpened(twin.ID)
+	b.sync(t)
+	if _, ok := b.store.Note(twin.ID); !ok || len(b.store.Notes()) != 2 {
+		t.Fatalf("open note linked: %d notes", len(b.store.Notes()))
+	}
+}
+
+// A held-back deletion loses against a local edit. Closing the editor starts a sync, which
+// pushes the edit: the note comes back on the other device.
+func TestClosingEditorSyncsHeldBackNote(t *testing.T) {
+	server, keys := account(t)
+	a, b := newDevice(t, server, keys), newDevice(t, server, keys)
+	note := NewNote(TypeNote)
+	note.Title = "Draft"
+	_ = a.store.Save(note)
+	a.sync(t)
+	b.sync(t)
+	b.store.EditorOpened(note.ID)
+	_ = a.store.DeleteForever(note.ID)
+	a.sync(t)
+	b.sync(t) // the deletion waits for the editor
+	edited, _ := b.store.Note(note.ID)
+	edited.Body = "typed on B"
+	_ = b.store.Save(edited)
+	b.sync(t) // held back: not pushed
+	syncs := 0
+	b.store.OnLocalChange = func() { syncs++ }
+	b.store.EditorClosed(note.ID)
+	if syncs != 1 {
+		t.Fatalf("syncs after close: %d", syncs)
+	}
+	b.sync(t)
+	a.sync(t)
+	if n, ok := a.store.Note(note.ID); !ok || n.Body != "typed on B" {
+		t.Fatalf("local edit lost: %+v %v", n, ok)
 	}
 }
 

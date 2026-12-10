@@ -12,3 +12,6 @@ func (a *App) StartClipboardRecording() error {
 }
 
 func (a *App) StopClipboardRecording() {}
+
+// CopySecret reports false: on Linux the UI copies the sync key and empties the clipboard itself.
+func (a *App) CopySecret(string) (bool, error) { return false, nil }

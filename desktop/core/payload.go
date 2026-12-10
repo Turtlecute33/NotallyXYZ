@@ -85,6 +85,9 @@ func DecodeNote(id string, data []byte) (Note, bool) {
 	get("type", &n.Type)
 	get("folder", &n.Folder)
 	get("color", &n.Color)
+	if !validColor(n.Color) {
+		n.Color = ColorDefault // like Android
+	}
 	get("title", &n.Title)
 	get("pinned", &n.Pinned)
 	get("timestamp", &n.Timestamp)
@@ -170,9 +173,10 @@ func DecodeNote(id string, data []byte) (Note, bool) {
 	}
 	get("viewMode", &n.ViewMode)
 
+	// A null is the same as a missing key (PROTOCOL.md §5): it is not kept.
 	extra := map[string]json.RawMessage{}
 	for k, v := range raw {
-		if !noteKeys[k] {
+		if !noteKeys[k] && !bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
 			extra[k] = v
 		}
 	}
@@ -230,6 +234,22 @@ func validUnit(u string) bool {
 }
 
 func validOccurrence(o int) bool { return o == -1 || (o >= 1 && o <= 4) }
+
+// validColor: DEFAULT, #RRGGBB or #AARRGGBB (PROTOCOL.md §5).
+func validColor(c string) bool {
+	if c == ColorDefault {
+		return true
+	}
+	if (len(c) != 7 && len(c) != 9) || c[0] != '#' {
+		return false
+	}
+	for _, r := range c[1:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}
 
 func EncodeLabel(l Label) []byte {
 	out, _ := json.Marshal(map[string]any{"v": 1, "value": l.Value, "order": l.Order})

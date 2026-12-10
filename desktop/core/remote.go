@@ -172,7 +172,8 @@ func (s *NoteStore) apply(tx *Tx, kind, id string, seq int64, sealed, plain []by
 	if row == nil {
 		for twin := range unsynced {
 			n, ok := s.notes[twin]
-			if !ok || !SameText(n, remote) {
+			// Not a note open in an editor: the editor would save it again under its old id.
+			if !ok || s.openEditors[twin] || !SameText(n, remote) {
 				continue
 			}
 			delete(unsynced, twin)
@@ -224,12 +225,13 @@ func (s *NoteStore) apply(tx *Tx, kind, id string, seq int64, sealed, plain []by
 func (s *NoteStore) applyPending(id string) {
 	s.mu.Lock()
 	var ops []memOp
-	local := false
+	local, took := false, false
 	err := s.local.Update(func(tx *Tx) error {
 		p := tx.TakePending(id)
 		if p == nil {
 			return nil
 		}
+		took = true
 		row := tx.Record("note", id)
 		if row != nil && row.Seq >= p.Seq {
 			return nil
@@ -252,6 +254,11 @@ func (s *NoteStore) applyPending(id string) {
 	s.mu.Unlock()
 	if err == nil && len(ops) > 0 {
 		s.emit(local)
+	}
+	// Also without a change in memory a sync is needed: the note was not pushed while the version
+	// waited (a local edit beats a deletion), or a damaged version is pulled again.
+	if err == nil && took && !local && s.OnLocalChange != nil {
+		s.OnLocalChange()
 	}
 }
 

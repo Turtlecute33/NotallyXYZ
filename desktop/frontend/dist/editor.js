@@ -2,6 +2,7 @@
 // attachments and labels. Changes are saved after a short pause and when the editor closes.
 import { iconEl } from './icons.js';
 import { ListEditor } from './listeditor.js';
+import { normalized } from './listops.js';
 import { B, I, M, S, RichText } from './richtext.js';
 import { PRESETS, ago, applyColor, confirm, dialog, fullDate, h, iconButton, menu, prompt, rgba, shortDate, toast, errText } from './ui.js';
 
@@ -82,7 +83,7 @@ export class NoteEditor {
         onChange: (items) => this.update((x) => { x.items = items; }, true),
       });
       page.appendChild(this.list.el);
-      if (!n.items.length && this.editable) this.list.add();
+      if (!n.items.length && this.editable) this.list.add(true);
     }
     this.attachments = h('div', { class: 'attachments' });
     page.appendChild(this.attachments);
@@ -231,6 +232,8 @@ export class NoteEditor {
     if (!this.dirty || (this.isDraft && isEmptyNote(this.note))) return true;
     this.dirty = false;
     const snapshot = clone(this.note);
+    // Empty list items are not saved, like on Android and macOS. The editor keeps them to type in.
+    if (snapshot.type === 'LIST') snapshot.items = normalized(snapshot.items.filter((i) => i.body !== ''), this.app.settings.autoSortChecked);
     try {
       await api().SaveNote(snapshot);
       this.isDraft = false;
@@ -245,7 +248,12 @@ export class NoteEditor {
 
   // Takes a newer version from the store (labels renamed, sync) while nothing is pending here.
   external(note) {
-    if (!note || this.dirty || this.timer || JSON.stringify(clone(note)) === JSON.stringify(this.lastSaved)) return;
+    if (!note || this.dirty || this.timer) return;
+    if (JSON.stringify(clone(note)) === JSON.stringify(this.lastSaved)) {
+      // The same note, but an image that was not downloaded can be there now.
+      if (this.attachments.querySelector('.missing')) this.renderAttachments();
+      return;
+    }
     const focusInside = this.el.contains(document.activeElement);
     this.note = clone(note);
     this.lastSaved = clone(note);
@@ -263,13 +271,16 @@ export class NoteEditor {
   async close() {
     this.stopRecording();
     if (!(await this.save())) return false;
-    if (this.closed) return true;
-    this.closed = true;
+    if (this.closed) return this.closed; // resolves when the first close is done
+    let done;
+    this.closed = new Promise((r) => { done = r; });
     document.removeEventListener('keydown', this.onKey);
     this.rich?.destroy();
     this.el.remove();
-    api().EditorClosed(this.note.id);
+    // Go runs calls in parallel: an editor that opens next for this note must come after this.
+    await api().EditorClosed(this.note.id).catch(() => {});
     this.app.editorClosed(this);
+    done(true);
     return true;
   }
 
@@ -292,7 +303,8 @@ export class NoteEditor {
     if (!(await this.save())) return;
     let copy;
     try { copy = await api().Duplicate(this.note.id); } catch (e) { toast(errText(e)); return; }
-    if (await this.close()) this.app.openNote(copy.id);
+    // The list of notes is read again a bit later: open the returned copy.
+    if (await this.close()) this.app.openNote(copy.id, copy);
   }
 
   // Labels
@@ -439,7 +451,7 @@ export class NoteEditor {
       for (const img of n.images) {
         const el = h('img', { src: attURL(img.localName, img.mimeType), alt: img.originalName, loading: 'lazy',
           onclick: () => this.app.lightbox(attURL(img.localName, img.mimeType)) });
-        el.addEventListener('error', () => el.replaceWith(h('div', { class: 'muted small', style: 'padding:12px', text: 'Not downloaded yet' })));
+        el.addEventListener('error', () => el.replaceWith(h('div', { class: 'muted small missing', style: 'padding:12px', text: 'Not downloaded yet' })));
         const cell = h('div', { class: 'img', oncontextmenu: (e) => {
           e.preventDefault();
           menu(e.clientX, e.clientY, [

@@ -50,6 +50,8 @@ manager. Settings can show it again on a connected computer.
   Linux, Credential Manager on Windows). Without a key store, it goes into a file that only your
   user can read; setup tells you, and Settings shows which one is used. When a key store works
   later, the app moves the key into it at the next start and deletes the file.
+- A copied sync key is removed from the clipboard after 60 seconds, if the clipboard still holds
+  it. On Windows, the copy also stays out of the clipboard history and the cloud clipboard.
 - Notes are encrypted with AES-256-GCM before they leave the computer; the server sees only random
   ids and padded ciphertext. The local cache keeps the records and attachments exactly as sealed on
   the server; notes are decrypted only in memory.

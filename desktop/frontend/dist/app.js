@@ -35,7 +35,14 @@ function applyAppearance() {
 
 // Data
 
-async function reload() {
+// One reload at a time: Go answers calls in parallel, and an older answer must not come last.
+let reloading = Promise.resolve();
+function reload() {
+  reloading = reloading.then(readState, readState);
+  return reloading;
+}
+
+async function readState() {
   app.state = await api.GetState();
   app.settings = app.state.settings;
   applyAppearance();
@@ -55,9 +62,11 @@ async function refresh() {
   refreshQueued = false;
   const wasConnected = app.state?.connected;
   const wasError = app.state?.startupError;
+  const wasStarting = app.state?.starting;
   await reload();
-  // A startup error can come after the first GetState. Draw the setup screen again to show it.
-  if (app.state.connected !== wasConnected || (!app.state.connected && app.state.startupError !== wasError)) return render();
+  // A startup error, or the end of the startup, can come after the first GetState. Draw the setup screen again.
+  if (app.state.connected !== wasConnected ||
+    (!app.state.connected && (app.state.startupError !== wasError || app.state.starting !== wasStarting))) return render();
   if (!app.state.connected) return;
   renderSidebar();
   // The editor covers the grid. editorClosed() calls refresh(), and that draws the grid.
@@ -143,19 +152,19 @@ function renderSidebar() {
 
 async function newLabel() {
   const v = await prompt('New label', '', 'Name', 'Create');
-  if (v?.trim()) await api.CreateLabel(v.trim());
+  if (v?.trim()) await ok(api.CreateLabel(v.trim()));
 }
 
 async function renameLabel(old) {
   const v = await prompt('Rename label', old, 'Name', 'Rename');
   if (!v?.trim() || v.trim() === old) return;
-  await api.RenameLabel(old, v.trim());
+  if (!(await ok(api.RenameLabel(old, v.trim())))) return;
   if (app.view.kind === 'label' && app.view.name === old) app.view = { kind: 'label', name: v.trim() };
 }
 
 async function deleteLabel(value) {
   if (!(await confirm(`Delete label “${value}”?`, 'It is removed from all notes. The notes stay.', 'Delete label'))) return;
-  await api.DeleteLabel(value);
+  if (!(await ok(api.DeleteLabel(value)))) return;
   if (app.view.kind === 'label' && app.view.name === value) app.view = { kind: 'notes' };
 }
 
@@ -181,6 +190,9 @@ function viewTitle() {
   return { notes: 'Notes', reminders: 'Reminders', unlabeled: 'Unlabeled', archived: 'Archived', deleted: 'Deleted' }[app.view.kind] ?? app.view.name;
 }
 
+// One collator for all compares: localeCompare with options makes a new one for each call.
+const titleOrder = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 function filtered() {
   const v = app.view;
   let notes = app.notes.filter((n) => {
@@ -204,7 +216,7 @@ function filtered() {
   const cmp = {
     modified: (a, b) => a.modifiedTimestamp - b.modifiedTimestamp,
     created: (a, b) => a.timestamp - b.timestamp,
-    title: (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }),
+    title: (a, b) => titleOrder.compare(a.title, b.title),
     color: (a, b) => (a.color < b.color ? -1 : a.color > b.color ? 1 : a.timestamp - b.timestamp),
   }[s.sortBy];
   return notes.sort((a, b) => {
@@ -294,6 +306,7 @@ function cards(notes) {
 
 // Cards go into the shortest column, in order, like a staggered grid.
 function layoutMasonry(box) {
+  if (!box.isConnected) return; // a newer render replaced this grid
   const width = box.clientWidth || document.getElementById('content').clientWidth - 40;
   const gap = 12, min = 230;
   const n = Math.max(1, Math.floor((width + gap) / (min + gap)));
@@ -301,13 +314,17 @@ function layoutMasonry(box) {
   box.cols = n;
   box.textContent = '';
   const cols = Array.from({ length: n }, () => box.appendChild(h('div', { class: 'col' })));
+  // All cards go into the first column (all columns have the same width), so that one layout
+  // gives every height. Then each card moves to the shortest column.
+  const all = box.notes.map(card);
+  for (const c of all) cols[0].appendChild(c);
+  const sizes = all.map((c) => c.offsetHeight);
   const heights = new Array(n).fill(0);
-  for (const note of box.notes) {
+  all.forEach((c, k) => {
     const i = heights.indexOf(Math.min(...heights));
-    const c = card(note);
-    cols[i].appendChild(c);
-    heights[i] += c.offsetHeight + gap;
-  }
+    if (i !== 0) cols[i].appendChild(c);
+    heights[i] += sizes[k] + gap;
+  });
 }
 
 new ResizeObserver(() => document.querySelectorAll('.masonry').forEach(layoutMasonry)).observe(document.body);
@@ -330,7 +347,10 @@ function card(note) {
   if (note.pinned) inner.appendChild(h('span', { class: 'pin-mark', title: 'Pinned' }, iconEl('pin')));
   if (note.title) inner.appendChild(h('div', { class: 'title', text: note.title }));
   const meta = h('div', { class: 'meta' });
-  if (s.showDate) meta.appendChild(h('span', { text: s.sortBy === 'created' ? 'Created ' + ago(note.timestamp) : 'Modified ' + ago(note.modifiedTimestamp) }));
+  if (s.showDate) {
+    const [prefix, ts] = s.sortBy === 'created' ? ['Created ', note.timestamp] : ['Modified ', note.modifiedTimestamp];
+    meta.appendChild(h('span', { text: prefix + ago(ts), 'data-ago': String(ts), 'data-prefix': prefix }));
+  }
   if (note.nextReminder) meta.appendChild(h('span', { class: 'chip' }, iconEl('bell'), shortDate(note.nextReminder)));
   if (note.audios.length) meta.appendChild(iconEl('wave'));
   if (meta.childElementCount) inner.appendChild(meta);
@@ -421,8 +441,9 @@ async function newNote(type) {
   openEditor(note, true);
 }
 
-function openNote(id) {
-  const note = app.notes.find((n) => n.id === id);
+// fallback: a note that Go just made, before the list of notes is read again.
+function openNote(id, fallback) {
+  const note = app.notes.find((n) => n.id === id) || fallback;
   if (!note) { toast('This note is not on this device.'); return; }
   const want = { NOTES: null, ARCHIVED: 'archived', DELETED: 'deleted' }[note.folder];
   if (want && app.view.kind !== want) go({ kind: want });
@@ -431,11 +452,20 @@ function openNote(id) {
 }
 app.openNote = openNote;
 
+// One open at a time: a second one (a held Ctrl+N) while the old editor closes is dropped, else
+// two editors would open and one would never close.
+let opening = false;
 async function openEditor(note, isDraft) {
-  closeSettings();
-  if (app.editor && !(await app.editor.close())) return; // not saved: it stays open
-  app.editor = new NoteEditor(app, note, isDraft);
-  document.getElementById('main').appendChild(app.editor.el);
+  if (opening) return;
+  opening = true;
+  try {
+    closeSettings();
+    if (app.editor && !(await app.editor.close())) return; // not saved: it stays open
+    app.editor = new NoteEditor(app, note, isDraft);
+    document.getElementById('main').appendChild(app.editor.el);
+  } finally {
+    opening = false;
+  }
 }
 
 app.editorClosed = (editor) => {
@@ -470,7 +500,7 @@ async function openSettings() {
 }
 
 function closeSettings() {
-  document.querySelector('.settings')?.remove();
+  document.querySelector('.settings')?.unmount(); // also removes its key listener
   if (app.settingsOpen) { app.settingsOpen = false; renderSidebar(); }
 }
 
@@ -498,9 +528,14 @@ rt.EventsOn('quit', async () => {
   if (!app.editor || (await app.editor.save())) rt.Quit();
   else toast('The note is not saved. Close the window again to quit without saving it.', null, 15000);
 });
-window.addEventListener('focus', () => { if (app.state?.connected) api.SyncNow(); });
-// Relative dates and next reminders stay current.
-setInterval(() => { if (app.state?.connected && !app.editor) refresh(); }, 60e3);
+window.addEventListener('focus', () => { if (app.state?.connected) api.SyncOnFocus(); });
+// Relative dates and next reminders stay current. The notes are read again only when a reminder
+// passed (Go computes the next one); else only the dates change, in place.
+setInterval(() => {
+  if (!app.state?.connected || app.editor) return;
+  if (app.notes.some((n) => n.nextReminder && n.nextReminder <= Date.now())) refresh();
+  else document.querySelectorAll('[data-ago]').forEach((el) => { el.textContent = el.dataset.prefix + ago(Number(el.dataset.ago)); });
+}, 60e3);
 
 document.addEventListener('contextmenu', (e) => {
   // Keep the default menu (copy, paste) only in text fields.

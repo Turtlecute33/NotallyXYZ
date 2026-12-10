@@ -48,15 +48,24 @@ func OpenNoteStore(dir string, keys Keys) (*NoteStore, error) {
 	s := &NoteStore{Keys: keys, local: local, notes: map[string]Note{}, labels: map[string]Label{},
 		openEditors: map[string]bool{}, cache: blobCache{max: 64 << 20}}
 	var pending map[string]bool
+	sealed, opened := 0, 0
 	_ = local.View(func(tx *Tx) error {
 		for _, r := range tx.Records() {
 			if !r.Deleted && r.Sealed != nil {
-				s.loadIntoMemory(r.Kind, r.ID, r.Sealed)
+				sealed++
+				if s.loadIntoMemory(r.Kind, r.ID, r.Sealed) {
+					opened++
+				}
 			}
 		}
 		pending = tx.PendingIDs()
 		return nil
 	})
+	// Not one record opens: the key is not the key of these notes. A sync would mix up two accounts.
+	if sealed > 0 && opened == 0 {
+		local.Close()
+		return nil, errors.New("the saved sync key does not open them")
+	}
 	// Remote versions held back for an editor when the app quit.
 	for id := range pending {
 		s.applyPending(id)
@@ -66,10 +75,11 @@ func OpenNoteStore(dir string, keys Keys) (*NoteStore, error) {
 
 func (s *NoteStore) Close() error { return s.local.Close() }
 
-func (s *NoteStore) loadIntoMemory(kind, id string, sealed []byte) {
+// loadIntoMemory reports whether the record opens with the key.
+func (s *NoteStore) loadIntoMemory(kind, id string, sealed []byte) bool {
 	plain, err := s.Keys.Open(kind, id, sealed)
 	if err != nil {
-		return
+		return false
 	}
 	switch kind {
 	case "note":
@@ -81,6 +91,23 @@ func (s *NoteStore) loadIntoMemory(kind, id string, sealed []byte) {
 			s.labels[id] = l
 		}
 	}
+	return true
+}
+
+// hasUnreadableNotes reports whether a stored note is not in memory (it did not open at start).
+func (s *NoteStore) hasUnreadableNotes() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	_ = s.local.View(func(tx *Tx) error {
+		for _, r := range tx.Records() {
+			if _, ok := s.notes[r.ID]; r.Kind == "note" && !r.Deleted && r.Sealed != nil && !ok {
+				found = true
+			}
+		}
+		return nil
+	})
+	return found
 }
 
 func (s *NoteStore) emit(local bool) {
@@ -285,6 +312,7 @@ func (s *NoteStore) Duplicate(id string) (Note, error) {
 	c.ModifiedTimestamp = c.Timestamp
 	c.Reminders = nil
 	c.Labels = append([]string{}, original.Labels...)
+	c.normalize() // the UI opens the returned note: no null lists
 	return c, s.Save(c)
 }
 
@@ -363,7 +391,9 @@ func (s *NoteStore) RenameLabel(old, value string) error {
 		s.finish(ops)
 	}
 	s.mu.Unlock()
-	s.emit(true)
+	if err == nil {
+		s.emit(true)
+	}
 	return err
 }
 
@@ -385,7 +415,9 @@ func (s *NoteStore) DeleteLabel(value string) error {
 		s.finish(ops)
 	}
 	s.mu.Unlock()
-	s.emit(true)
+	if err == nil {
+		s.emit(true)
+	}
 	return err
 }
 
@@ -465,6 +497,11 @@ func writeFileAtomic(path string, data []byte) error {
 		tmp.Close()
 		return err
 	}
+	// On disk before the rename: a power loss must not leave an empty blob.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -492,6 +529,11 @@ func (s *NoteStore) AttachmentData(localName string) ([]byte, error) {
 func (s *NoteStore) ReferencedBlobIDs() map[string]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.referencedLocked()
+}
+
+// referencedLocked is ReferencedBlobIDs while s.mu is held.
+func (s *NoteStore) referencedLocked() map[string]bool {
 	out := map[string]bool{}
 	for _, n := range s.notes {
 		for _, name := range n.AttachmentNames() {

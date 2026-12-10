@@ -213,7 +213,8 @@ export class RichText {
     this.lastTyping = typing;
     if (merge) return;
     this.history.push(this.snapshot(this.lastSel));
-    if (this.history.length > 200) this.history.shift();
+    // At most 200 steps, and fewer for a long text: each step holds a copy of the text and its marks.
+    while (this.history.length > 200 || (this.history.length > 1 && this.history.length * this.text.length > 4e6)) this.history.shift();
     this.future = [];
   }
 
@@ -240,9 +241,10 @@ export class RichText {
       const inside = start > 0 && end < O.length && this.marks[start - 1] & L && this.marks[end] & L && this.links[start - 1] === this.links[end];
       if (!inside) { m &= ~L; l = undefined; }
     }
+    // New arrays, not splice(...spread): a long paste has more characters than a call takes arguments.
+    this.marks = this.marks.slice(0, start).concat(new Array(str.length).fill(m), this.marks.slice(end));
+    this.links = this.links.slice(0, start).concat(new Array(str.length).fill(m & L ? l : undefined), this.links.slice(end));
     this.text = O.slice(0, start) + str + O.slice(end);
-    this.marks.splice(start, end - start, ...new Array(str.length).fill(m));
-    this.links.splice(start, end - start, ...new Array(str.length).fill(m & L ? l : undefined));
     this.edited = true;
   }
 
@@ -278,6 +280,11 @@ export class RichText {
     while (p < max && O[p] === N[p]) p++;
     let s = 0;
     while (s < max - p && O[O.length - 1 - s] === N[N.length - 1 - s]) s++;
+    // Not inside a surrogate pair (an emoji that changed into one with the same half): the
+    // replaced range takes the whole character, so that its marks stay one.
+    const high = (c) => c >= 0xd800 && c <= 0xdbff, low = (c) => c >= 0xdc00 && c <= 0xdfff;
+    if (p > 0 && high(O.charCodeAt(p - 1))) p--;
+    if (s > 0 && low(O.charCodeAt(O.length - s))) s--;
     this.push(true);
     this.splice(p, O.length - s, N.slice(p, N.length - s));
     this.render(sel);
@@ -374,11 +381,18 @@ export class RichText {
     this.apply((i) => { this.marks[i] = 0; this.links[i] = undefined; });
   }
 
+  // A link without linkData (NotallyX makes these) links to its own text.
   selectedLink() {
     const r = this.range() || this.lastSel;
     if (!r) return '';
     const i = Math.min(r.start, this.text.length - 1);
-    return i >= 0 && this.marks[i] & L ? this.links[i] ?? '' : '';
+    if (i < 0 || !(this.marks[i] & L)) return '';
+    if (this.links[i] != null) return this.links[i];
+    const same = (j) => this.marks[j] & L && this.links[j] == null;
+    let a = i, b = i + 1;
+    while (a > 0 && same(a - 1)) a--;
+    while (b < this.text.length && same(b)) b++;
+    return this.text.slice(a, b);
   }
 
   changed() { this.onChange?.(this.text, this.spans()); }

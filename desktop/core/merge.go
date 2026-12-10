@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 )
@@ -69,7 +70,7 @@ func Merge(base *Note, local, remote Note) MergeResult {
 	pick(func(n Note) any { return n.Timestamp }, func(o *Note, r Note) { o.Timestamp = r.Timestamp })
 	pick(func(n Note) any { return n.Reminders }, func(o *Note, r Note) { o.Reminders = r.Reminders })
 	pick(func(n Note) any { return n.ViewMode }, func(o *Note, r Note) { o.ViewMode = r.ViewMode })
-	pick(func(n Note) any { return string(n.Extra) }, func(o *Note, r Note) { o.Extra = r.Extra })
+	out.Extra = mergeExtra(base, local, remote)
 
 	out.Labels = union(base, local, remote, func(n Note) []string { return n.Labels }, func(s string) string { return s })
 	out.Images = union(base, local, remote, func(n Note) []FileAttachment { return n.Images }, func(f FileAttachment) string { return f.LocalName })
@@ -77,6 +78,47 @@ func Merge(base *Note, local, remote Note) MergeResult {
 	out.Audios = union(base, local, remote, func(n Note) []Audio { return n.Audios }, func(a Audio) string { return a.Name })
 	out.ModifiedTimestamp = max(local.ModifiedTimestamp, remote.ModifiedTimestamp)
 	return MergeResult{Note: out, ConflictCopy: copy}
+}
+
+// mergeExtra merges the unknown top-level keys one by one, like Android: a key that only the
+// remote side changed (or removed) takes the remote value, every other key stays local.
+func mergeExtra(base *Note, local, remote Note) json.RawMessage {
+	object := func(raw json.RawMessage) map[string]json.RawMessage {
+		m := map[string]json.RawMessage{}
+		_ = json.Unmarshal(raw, &m)
+		return m
+	}
+	l, r := object(local.Extra), object(remote.Extra)
+	var b map[string]json.RawMessage
+	if base != nil {
+		b = object(base.Extra)
+	}
+	changed := func(side map[string]json.RawMessage, k string) bool {
+		if base == nil {
+			return true
+		}
+		v, ok := side[k]
+		w, okBase := b[k]
+		return ok != okBase || string(v) != string(w)
+	}
+	keys := map[string]bool{}
+	for k := range l {
+		keys[k] = true
+	}
+	for k := range r {
+		keys[k] = true
+	}
+	for k := range keys {
+		if changed(r, k) && !changed(l, k) {
+			if v, ok := r[k]; ok {
+				l[k] = v
+			} else {
+				delete(l, k)
+			}
+		}
+	}
+	out, _ := json.Marshal(l)
+	return canonicalObject(out)
 }
 
 func union[T any](base *Note, local, remote Note, get func(Note) []T, key func(T) string) []T {

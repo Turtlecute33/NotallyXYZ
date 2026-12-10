@@ -10,6 +10,8 @@ import (
 	"time"
 
 	bolt "go.etcd.io/bbolt"
+
+	"notallyxyz-server/seal"
 )
 
 // Record is one record in the local cache, sealed exactly as on the server.
@@ -248,9 +250,11 @@ func (t *Tx) SetCursor(seq int64) error { return t.SetMeta("cursor", strconv.For
 
 func (s *LocalStore) BlobPath(id string) string { return filepath.Join(s.BlobDir, id) }
 
+// HasBlob: a file shorter than the smallest sealed blob (cut by a power loss) counts as missing,
+// so that it is downloaded again and not uploaded.
 func (s *LocalStore) HasBlob(id string) bool {
-	_, err := os.Stat(s.BlobPath(id))
-	return err == nil
+	st, err := os.Stat(s.BlobPath(id))
+	return err == nil && st.Size() >= int64(seal.SealedSize(0))
 }
 
 func (t *Tx) AddBlob(id string, uploaded bool) error {
