@@ -56,7 +56,15 @@ jobs:
       - name: Install GTK and WebKitGTK
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev pkg-config
       - name: Version
-        run: echo "VERSION=$(echo "$GITHUB_REF_NAME" | sed -n 's/^v//p' | grep . || echo 0.0.0-dev)" >> "$GITHUB_ENV"
+        # The version goes into sed, the linker flags and the package names: accept only a safe form.
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
+              { echo "The tag must be like v1.2.3 or v1.2.3-rc1." >&2; exit 1; }
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=0.0.0-dev" >> "$GITHUB_ENV"
+          fi
       - name: Build
         working-directory: desktop
         run: |
@@ -114,7 +122,15 @@ jobs:
           check-latest: true
           cache: false # release builds do not use a cache that other runs can write
       - name: Version
-        run: echo "VERSION=$(echo "$GITHUB_REF_NAME" | sed -n 's/^v//p' | grep . || echo 0.0.0-dev)" >> "$GITHUB_ENV"
+        # The version goes into sed, the linker flags and the package names: accept only a safe form.
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
+              { echo "The tag must be like v1.2.3 or v1.2.3-rc1." >&2; exit 1; }
+            echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          else
+            echo "VERSION=0.0.0-dev" >> "$GITHUB_ENV"
+          fi
       - name: Build
         working-directory: desktop
         run: |
@@ -132,6 +148,9 @@ jobs:
     needs: [linux, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # Two runs for one tag must not change SHA256SUMS at the same time.
+    concurrency:
+      group: desktop-release-${{ github.ref }}
     permissions:
       contents: write
       id-token: write
@@ -150,10 +169,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
+          # A tag with a hyphen (v1.2.3-rc1) is a pre-release.
+          pre=(); [[ "$TAG" == *-* ]] && pre=(--prerelease)
           gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --verify-tag --title "NotallyXYZ ${TAG#v}" --notes "Release ${TAG#v}."
+            gh release create "$TAG" --verify-tag --title "NotallyXYZ ${TAG#v}" --notes "Release ${TAG#v}." "${pre[@]}"
           # One SHA256SUMS for all files: add the desktop files to the list of the Android and macOS files.
-          # The new lines come first, because sort -u keeps the first line of each file name.
+          # The new lines come first, because a stable sort -u keeps the first line of each file name.
           cd out
           # Stop if the existing list cannot be read, else the new list loses the Android and macOS lines.
           assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
@@ -163,6 +184,6 @@ jobs:
             : > "$RUNNER_TEMP/existing"
           fi
           sha256sum * > "$RUNNER_TEMP/desktop"
-          cat "$RUNNER_TEMP/desktop" "$RUNNER_TEMP/existing" | sort -k2 -u > SHA256SUMS
+          cat "$RUNNER_TEMP/desktop" "$RUNNER_TEMP/existing" | sort -s -k2 -u > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" * --clobber

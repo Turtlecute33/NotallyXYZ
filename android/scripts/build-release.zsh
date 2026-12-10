@@ -11,6 +11,7 @@ ORG_GRADLE_PROJECT_RELEASE_STORE_PASSWORD=$password \
 ORG_GRADLE_PROJECT_RELEASE_KEY_ALIAS=notallyxyz \
 ORG_GRADLE_PROJECT_RELEASE_KEY_PASSWORD=$password \
   ./gradlew --no-daemon --console=plain assembleRelease "$@"
-apk=(app/build/outputs/apk/release/*.apk)
+# The exact file of this version: the folder can hold the APK of an older version too.
+apk=app/build/outputs/apk/release/NotallyXYZ-$(sed -n 's/^app\.versionName=//p' gradle.properties).apk
 "$HOME/Library/Android/sdk/build-tools/$(ls $HOME/Library/Android/sdk/build-tools | sort -V | tail -1)/apksigner" verify --print-certs $apk | grep -i 'SHA-256'
 echo "APK: $PWD/$apk"

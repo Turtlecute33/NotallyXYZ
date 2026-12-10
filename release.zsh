@@ -22,6 +22,8 @@ if [[ $version == android ]]; then
   cp $root/android/app/build/outputs/apk/release/NotallyXYZ-$name.apk $out/NotallyXYZ-android-$name.apk
 else
   [[ $version =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || { print -u2 "The version must be like 1.2.3."; exit 2 }
+  plist=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' $root/mac/Resources/Info.plist)
+  [[ $plist == $version ]] || { print -u2 "mac/Resources/Info.plist has version $plist, not $version."; exit 2 }
   out=$root/dist/$version
   rm -rf $out && mkdir -p $out
   print "== macOS"

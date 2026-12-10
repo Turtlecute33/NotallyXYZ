@@ -1,5 +1,8 @@
 # Zapstore listing. The Zapstore indexer reads this file and publishes each new GitHub release.
 repository: https://github.com/Turtlecute33/NotallyXYZ
+# Only the Android releases (tag android-<version>) have an APK. The v* releases are for the
+# other platforms.
+release_filter: '^android-'
 summary: Notes with end-to-end encrypted sync to your own server. No account, no trackers.
 description: |
   NotallyXYZ is a fork of NotallyX, the minimal notes app. It adds one feature: sync between your
