@@ -17,7 +17,9 @@ struct NoteEditor: View {
     @State private var showLabels = false
     @State private var showColors = false
     @State private var showReminders = false
-    @State private var importing: NoteStore.AttachmentKind?
+    // Two values: SwiftUI sets `importing` to false before it calls the completion.
+    @State private var importing = false
+    @State private var importKind = NoteStore.AttachmentKind.file
     @State private var linkText = ""
     @State private var editingLink = false
     @State private var confirmDeleteChecked = false
@@ -80,11 +82,10 @@ struct NoteEditor: View {
         .onChange(of: note.map { !$0.isReadOnly && $0.folder != .deleted } ?? false) { _, editable in
             if !editable { ClipboardRecorder.shared.stop(id) }
         }
-        .sheet(isPresented: $showReminders) { RemindersSheet(note: binding(\.reminders, content: false)) }
-        .fileImporter(isPresented: Binding(get: { importing != nil }, set: { if !$0 { importing = nil } }),
-                      allowedContentTypes: importing == .image ? [.image] : [.item],
+        .sheet(isPresented: $showReminders) { RemindersSheet(note: binding(\.reminders, content: false, empty: [])) }
+        .fileImporter(isPresented: $importing, allowedContentTypes: importKind == .image ? [.image] : [.item],
                       allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result, let kind = importing { attach(urls, kind) }
+            if case .success(let urls) = result { attach(urls, importKind) }
         }
         .alert("Link", isPresented: $editingLink) {
             TextField("https://…", text: $linkText)
@@ -154,7 +155,7 @@ struct NoteEditor: View {
 
     private func header(_ note: Note, editable: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            TextField("Title", text: binding(\.title, content: true), axis: .vertical)
+            TextField("Title", text: binding(\.title, content: true, empty: ""), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 22 * model.textSize.scale, weight: .medium))
                 .disabled(!editable)
@@ -175,7 +176,7 @@ struct NoteEditor: View {
 
     @ViewBuilder
     private func footer(_ note: Note) -> some View {
-        AttachmentsView(note: note, onRemove: removeAttachment)
+        AttachmentsView(note: note, onRemove: !note.isReadOnly && note.folder != .deleted ? removeAttachment : nil)
             .listRowBackground(Color.clear)
             .listRowSeparator(.hidden)
         if !note.labels.isEmpty {
@@ -203,13 +204,15 @@ struct NoteEditor: View {
                     .help("Reminders")
                 Button("Labels", systemImage: "tag") { showLabels = true }
                     .help("Labels")
-                    .popover(isPresented: $showLabels) { LabelPicker(selected: binding(\.labels, content: false)) }
+                    .popover(isPresented: $showLabels) { LabelPicker(selected: binding(\.labels, content: false, empty: [])) }
                 Button("Color", systemImage: "paintpalette") { showColors = true }
                     .help("Color")
-                    .popover(isPresented: $showColors) { ColorPickerView(color: binding(\.color, content: false)) }
+                    .popover(isPresented: $showColors) {
+                        ColorPickerView(color: binding(\.color, content: false, empty: NoteColor.defaultValue))
+                    }
                 Menu {
-                    Button("Add Images…") { importing = .image }
-                    Button("Add Files…") { importing = .file }
+                    Button("Add Images…") { importKind = .image; importing = true }
+                    Button("Add Files…") { importKind = .file; importing = true }
                 } label: { Label("Attach", systemImage: "paperclip") }
                     .help("Attach images or files")
                 Button(note.isReadOnly ? "Edit" : "Read only", systemImage: note.isReadOnly ? "pencil" : "book") {
@@ -218,8 +221,11 @@ struct NoteEditor: View {
                 .help(note.isReadOnly ? "Switch to edit mode" : "Switch to read-only mode")
                 Menu {
                     if !inWindow { Button("Open in New Window") { openWindow(id: "note", value: id) } }
-                    Button("Duplicate") { if let copy = model.store?.duplicate(id) { model.path = [copy.id] } }
-                    if note.type == .list {
+                    Button("Duplicate") {
+                        flush()  // the copy gets the text typed in the last moment too
+                        if let copy = model.store?.duplicate(id) { model.path = [copy.id] }
+                    }
+                    if note.type == .list && !note.isReadOnly {
                         Divider()
                         Button("Check All") { update(content: true) { n in setAll(&n, true) } }
                         Button("Uncheck All") { update(content: true) { n in setAll(&n, false) } }
@@ -239,8 +245,9 @@ struct NoteEditor: View {
 
     // MARK: Changes
 
-    private func binding<T>(_ path: WritableKeyPath<Note, T>, content: Bool) -> Binding<T> {
-        Binding(get: { note![keyPath: path] }, set: { value in update(content: content) { $0[keyPath: path] = value } })
+    /// `empty`: the value while the note is gone (deleted on another device while a sheet is open).
+    private func binding<T>(_ path: WritableKeyPath<Note, T>, content: Bool, empty: T) -> Binding<T> {
+        Binding(get: { note?[keyPath: path] ?? empty }, set: { value in update(content: content) { $0[keyPath: path] = value } })
     }
 
     private func update(content: Bool, _ change: (inout Note) -> Void) {
@@ -323,14 +330,19 @@ struct NoteEditor: View {
         guard let store = model.store else { return }
         Task {
             var added: [FileAttachment] = []
+            var failed: [String] = []
             for url in urls {
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
                 let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-                if let a = try? await store.importAttachment(from: url, mimeType: mime) { added.append(a) }
+                do { added.append(try await store.importAttachment(from: url, mimeType: mime)) } catch { failed.append(url.lastPathComponent) }
             }
             update(content: false) { n in
                 if kind == .image { n.images += added } else { n.files += added }
+            }
+            if !failed.isEmpty {
+                flush()  // first: a save that works clears the message
+                saveError = "Could not add \(failed.joined(separator: ", "))."
             }
         }
     }

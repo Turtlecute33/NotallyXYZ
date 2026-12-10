@@ -218,6 +218,145 @@ extension SyncTests {
             await a.engine.sync()
             #expect(a.engine.lastError?.hasPrefix("The server has older data than this Mac.") == true)
             await #expect(throws: APIError.http(409, "cursor_ahead")) { _ = try await a.engine.removeUnusedServerBlobs() }
+
+            // Stopped: no automatic sync and no live poll until the user syncs.
+            #expect(a.engine.halted)
+            try a.store.local.setCursor(0)  // as after the server got its data back
+            a.engine.schedule(after: 0)
+            await a.engine.sync()
+            #expect(a.engine.lastSync == nil)
+            await a.engine.sync(manual: true)
+            #expect(!a.engine.halted && a.engine.lastError == nil && a.engine.lastSync != nil)
+        }
+    }
+
+    @Test func unknownKeyStopsSync() async throws {
+        try await withAccount { _ in
+            let stranger = try client(.generate())  // as after another device deleted the account
+            defer { try? FileManager.default.removeItem(at: stranger.dir) }
+            await stranger.engine.sync()
+            #expect(stranger.engine.lastError == APIError.unauthorized.errorDescription)
+            #expect(stranger.engine.halted)
+        }
+    }
+
+    @Test func ownPushMovesTheCursor() async throws {
+        try await withAccount { keys in
+            let a = try client(keys), b = try client(keys)
+            defer { [a.dir, b.dir].forEach { try? FileManager.default.removeItem(at: $0) } }
+            var note = a.store.create(.note)
+            note.title = "Mine"
+            a.store.save(note)
+            try await sync(a)
+            // The live poll does not start a second sync for the own push.
+            #expect(a.store.local.cursor == (try a.store.local.record(kind: "note", id: note.id))?.seq)
+
+            // Another device writes between the pull and the push: the cursor stays, the pull gets it.
+            var other = b.store.create(.note)
+            other.title = "Other"
+            b.store.save(other)
+            try await sync(b)
+            var next = a.store.create(.note)
+            next.title = "Next"
+            a.store.save(next)
+            let before = a.store.local.cursor
+            _ = try await a.engine.push()
+            #expect(a.store.local.cursor == before)
+            try await sync(a)
+            #expect(a.store.notes[other.id]?.title == "Other")
+            #expect(a.store.local.cursor == (try a.store.local.record(kind: "note", id: next.id))?.seq)
+        }
+    }
+
+    @Test func firstPullDoesNotLinkNoteOpenInEditor() async throws {
+        try await withAccount { keys in
+            let a = try client(keys), d = try client(keys)
+            defer { [a.dir, d.dir].forEach { try? FileManager.default.removeItem(at: $0) } }
+            var note = a.store.create(.note)
+            note.title = "Same"
+            a.store.save(note)
+            try await sync(a)
+
+            var twin = d.store.create(.note)
+            twin.title = "Same"
+            d.store.save(twin)
+            d.store.editorOpened(twin.id)
+            try await sync(d)
+            #expect(d.store.notes.count == 2 && d.store.notes[twin.id]?.title == "Same")
+            d.store.editorClosed(twin.id)
+        }
+    }
+
+    @Test func cleanUpKeepsBlobOfHeldBackVersion() async throws {
+        try await withAccount { keys in
+            let a = try client(keys), b = try client(keys)
+            defer { [a.dir, b.dir].forEach { try? FileManager.default.removeItem(at: $0) } }
+            var note = a.store.create(.note)
+            note.title = "Photo"
+            a.store.save(note)
+            try await sync(a)
+            try await sync(b)
+
+            b.store.editorOpened(note.id)
+            let file = a.dir.appendingPathComponent("p.jpg")
+            try Data(repeating: 7, count: 1000).write(to: file)
+            var withImage = try #require(a.store.notes[note.id])
+            withImage.images = [try await a.store.importAttachment(from: file, mimeType: "image/jpeg")]
+            a.store.save(withImage)
+            try await sync(a)
+            try await sync(b)
+            #expect(b.store.waiting == [note.id])  // the notes of B do not use the image yet
+            let id = keys.blobID(withImage.images[0].localName)
+            #expect(try await b.engine.api.listBlobs().serverTime != nil)
+            // minAge < 0: every blob counts as old.
+            #expect(try await b.engine.removeUnusedServerBlobs(minAge: -60) == 0)
+            #expect(try await b.engine.api.missingBlobs([id]).isEmpty)
+            b.store.editorClosed(note.id)
+            #expect(try await b.engine.removeUnusedServerBlobs(minAge: -60) == 0)  // used now
+            #expect(try await b.engine.api.missingBlobs([id]).isEmpty)
+        }
+    }
+
+    @Test func noteTooLargeForServerDoesNotBlockOthers() async throws {
+        try await withAccount { keys in
+            let a = try client(keys), b = try client(keys)
+            defer { [a.dir, b.dir].forEach { try? FileManager.default.removeItem(at: $0) } }
+            var huge = a.store.create(.list)
+            huge.title = "Huge"
+            huge.items = (0..<60_000).map { ListItem(body: String(repeating: "x", count: 100), order: $0) }
+            a.store.save(huge)
+            var small = a.store.create(.note)
+            small.title = "Small"
+            a.store.save(small)
+            await a.engine.sync()
+            #expect(a.engine.lastError == SyncError.noteTooLarge.errorDescription)
+            try await sync(b)
+            #expect(b.store.notes[small.id]?.title == "Small" && b.store.notes[huge.id] == nil)
+        }
+    }
+
+    @Test func deletionGetsThroughWhenAccountIsFull() async throws {
+        try await withAccount(server: ["MAX_ACCOUNT_MB": "1"]) { keys in
+            let a = try client(keys), b = try client(keys)
+            defer { [a.dir, b.dir].forEach { try? FileManager.default.removeItem(at: $0) } }
+            var old = a.store.create(.note)
+            old.title = "Old"
+            a.store.save(old)
+            try await sync(a)
+            try await sync(b)
+            #expect(b.store.notes[old.id] != nil)
+
+            // The user deletes a note to make room, while a new attachment does not fit.
+            a.store.deleteForever(old.id)
+            let file = a.dir.appendingPathComponent("big.bin")
+            try Data(count: 3 << 19).write(to: file)
+            var big = a.store.create(.note)
+            big.files = [try await a.store.importAttachment(from: file, mimeType: "application/octet-stream")]
+            a.store.save(big)
+            await a.engine.sync()
+            #expect(a.engine.lastError == APIError.http(507, "quota_exceeded").errorDescription)
+            try await sync(b)
+            #expect(b.store.notes[old.id] == nil)
         }
     }
 
@@ -332,6 +471,27 @@ extension SyncTests {
         }
     }
 
+    @Test func importNotUsedYetStaysOnThisMac() async throws {
+        try await withAccount { keys in
+            let a = try client(keys)
+            defer { try? FileManager.default.removeItem(at: a.dir) }
+            let file = a.dir.appendingPathComponent("first.jpg")
+            try Data(repeating: 3, count: 5000).write(to: file)
+            // The first file of a multi-file import: the editor adds it when the last one is sealed.
+            let first = try await a.store.importAttachment(from: file, mimeType: "image/jpeg")
+            var other = a.store.create(.note)
+            other.title = "Typed meanwhile"
+            a.store.save(other)
+            try await sync(a)
+            #expect(a.store.hasAttachment(first.localName))
+            var note = a.store.create(.note)
+            note.images = [first]
+            a.store.save(note)
+            try await sync(a)
+            #expect(try await a.engine.api.missingBlobs([keys.blobID(first.localName)]).isEmpty)
+        }
+    }
+
     @Test func blobTooLargeForServerIsKept() async throws {
         try await withAccount(server: ["MAX_BLOB_MB": "1"]) { keys in
             let a = try client(keys)
@@ -355,6 +515,7 @@ extension SyncTests {
             #expect(a.store.hasAttachment(big.localName))  // stays on this Mac only, and pending
             #expect(try a.store.local.pendingBlobs() == [id])
             #expect(try await a.engine.api.missingBlobs([id]) == [id])
+            #expect(a.engine.refusedBlobs == [id])  // not uploaded again on each push
 
             // When no note uses it any more, it is removed after one hour.
             a.store.deleteForever(note.id)

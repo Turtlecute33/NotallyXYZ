@@ -11,6 +11,13 @@ public enum NoteColor {
         ("Flower", "#F8BBD0"), ("Blossom", "#F5E2DC"), ("Clay", "#E9E3D3"),
     ]
 
+    /// DEFAULT, #RRGGBB or #AARRGGBB, like Android. A note payload with another value reads as DEFAULT.
+    public static func isValid(_ value: String) -> Bool {
+        let hex = value.dropFirst()
+        return value == defaultValue
+            || value.hasPrefix("#") && (hex.count == 6 || hex.count == 8) && hex.allSatisfy { $0.isASCII && $0.isHexDigit }
+    }
+
     /// RGBA components 0...1, or nil for DEFAULT / invalid values.
     public static func rgba(_ value: String) -> (r: Double, g: Double, b: Double, a: Double)? {
         guard value.hasPrefix("#") else { return nil }
@@ -27,11 +34,12 @@ public enum NoteColor {
         }
     }
 
-    /// Relative luminance > 0.5 means dark text, like `isLightColor()` on Android.
+    /// True if dark text has more contrast on this color than light text, like `isLightColor()` on
+    /// Android: WCAG relative luminance (linear sRGB) over 0.179, where both have the same contrast.
     public static func isLight(_ value: String) -> Bool {
         guard let c = rgba(value) else { return true }
         func lin(_ x: Double) -> Double { x <= 0.03928 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
-        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b) > 0.5
+        return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b) > 0.179
     }
 
     public static func hex(r: Double, g: Double, b: Double) -> String {

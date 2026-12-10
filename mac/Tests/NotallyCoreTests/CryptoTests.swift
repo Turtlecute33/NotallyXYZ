@@ -109,4 +109,18 @@ private func keyData(_ key: SymmetricKey) -> Data { key.withUnsafeBytes { Data($
             #expect(try Seal.open(Data(contentsOf: sealed), key: key, ad: Seal.ad("blob", "x")) == data)
         }
     }
+
+    @Test func fileBehindSymbolicLinkIsSealedWhole() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256)
+        let data = Data((0..<100_000).map { UInt8(truncatingIfNeeded: $0 &* 3) })
+        let file = dir.appendingPathComponent("file.bin"), link = dir.appendingPathComponent("link.bin")
+        let sealed = dir.appendingPathComponent("s"), back = dir.appendingPathComponent("b")
+        try data.write(to: file)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        try Seal.sealFile(from: link, to: sealed, key: key, ad: Seal.ad("blob", "x"))
+        try Seal.openFile(from: sealed, to: back, key: key, ad: Seal.ad("blob", "x"))
+        #expect(try Data(contentsOf: back) == data)
+    }
 }

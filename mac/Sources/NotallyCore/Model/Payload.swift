@@ -60,7 +60,7 @@ public enum Payload {
         guard let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         var note = Note(id: id, type: NoteType(rawValue: dict.string("type") ?? "") ?? .note, now: dict.int64("timestamp") ?? 0)
         note.folder = Folder(rawValue: dict.string("folder") ?? "") ?? .notes
-        note.color = dict.string("color") ?? NoteColor.defaultValue
+        note.color = dict.string("color").flatMap { NoteColor.isValid($0) ? $0 : nil } ?? NoteColor.defaultValue
         note.title = dict.string("title") ?? ""
         note.pinned = dict.bool("pinned")
         note.modifiedTimestamp = dict.int64("modifiedTimestamp") ?? note.timestamp
@@ -100,7 +100,8 @@ public enum Payload {
             return Reminder(id: id, dateTime: dt, repetition: rep)
         }
         note.viewMode = dict.string("viewMode") == "READ_ONLY" ? "READ_ONLY" : "EDIT"
-        let unknown = dict.filter { !noteKeys.contains($0.key) }
+        // A null value is the same as a missing key (PROTOCOL.md §5): it is not kept.
+        let unknown = dict.filter { !noteKeys.contains($0.key) && !($0.value is NSNull) }
         note.extra = (try? JSONSerialization.data(withJSONObject: unknown, options: [.sortedKeys])) ?? Data("{}".utf8)
         return note
     }

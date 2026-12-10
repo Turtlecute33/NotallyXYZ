@@ -77,6 +77,32 @@ import Testing
         #expect(del.map(\.body) == ["B"])
     }
 
+    @Test func listEditsKeepGroups() {
+        // A group dropped between a parent and its children goes after the children.
+        var items = [ListItem(body: "A"), ListItem(body: "a1", isChild: true), ListItem(body: "a2", isChild: true),
+                     ListItem(body: "B"), ListItem(body: "b1", isChild: true)]
+        ListOps.move(&items, from: IndexSet(integer: 3), to: 2)
+        #expect(items.map(\.body) == ["A", "a1", "a2", "B", "b1"])
+        ListOps.move(&items, from: IndexSet(integer: 3), to: 1)
+        #expect(items.map(\.body) == ["A", "a1", "a2", "B", "b1"])
+        ListOps.move(&items, from: IndexSet(integer: 3), to: 0)
+        #expect(items.map(\.body) == ["B", "b1", "A", "a1", "a2"])
+
+        // "Add item" when all items are checked: a new parent at the start, not a child of the last group.
+        var done = [ListItem(body: "P", checked: true), ListItem(body: "c", checked: true, isChild: true)]
+        #expect(ListOps.insert(&done, after: -1) == 0)
+        #expect(!done[0].isChild && ListOps.normalized(done, autoSort: true).map(\.checked) == [false, true, true])
+
+        // An old row index after the list got shorter does nothing.
+        var short = [ListItem(body: "x")]
+        ListOps.setChecked(&short, at: 3, true)
+        ListOps.setChild(&short, at: 3, true)
+        ListOps.remove(&short, at: 3)
+        ListOps.move(&short, from: IndexSet(integer: 3), to: 0)
+        #expect(short == [ListItem(body: "x")])
+        #expect(ListOps.insert(&short, after: 7) == 1)
+    }
+
     @Test func listIsNotRewrittenWithoutEdits() throws {
         // As Android may store it: checked item first, no order, an empty item.
         let json = #"{"type":"LIST","title":"L","items":[{"body":"Done","checked":true},{"body":""},{"body":"Open"}]}"#
@@ -101,6 +127,25 @@ import Testing
                 var stepped = start
                 while stepped <= from { stepped = cal.date(byAdding: component, value: value, to: stepped)! }
                 #expect(r.nextNotification(after: from, calendar: cal) == stepped)
+            }
+        }
+    }
+
+    @Test func nthWeekdayJumpMatchesStepping() {
+        let cal = Calendar(identifier: .gregorian)
+        let start = cal.date(from: DateComponents(year: 2019, month: 3, day: 5, hour: 7, minute: 30))!
+        let from = cal.date(from: DateComponents(year: 2026, month: 11, day: 12, hour: 12))!
+        for (occurrence, weekday) in [(2, 3), (-1, 6), (4, 1)] {
+            for value in [1, 3, 7] {
+                let r = Reminder(id: 0, dateTime: Int64(start.timeIntervalSince1970 * 1000),
+                                 repetition: Repetition(value: value, unit: .months, occurrence: occurrence, dayOfWeek: weekday))
+                var month = cal.date(from: DateComponents(year: 2019, month: 3))!
+                var stepped: Date?
+                while stepped == nil {
+                    if let t = Reminder.occurrence(in: month, occurrence, weekday, timeOf: start, cal), t > from { stepped = t }
+                    month = cal.date(byAdding: .month, value: value, to: month)!
+                }
+                #expect(r.nextNotification(after: from, calendar: cal) == stepped, "\(occurrence) \(weekday) every \(value)")
             }
         }
     }
@@ -172,5 +217,11 @@ import Testing
         #expect(APIClient.validate("notes.example.com") == nil)
         #expect(APIClient.validate("https://u:p@notes.example.com") == nil)
         #expect(APIClient.validate("https://:p@notes.example.com") == nil)
+    }
+
+    @Test func httpDate() {
+        #expect(APIClient.httpDate("Sun, 06 Nov 1994 08:49:37 GMT") == Date(timeIntervalSince1970: 784_111_777))
+        #expect(APIClient.httpDate("Sunday, 06-Nov-94 08:49:37 GMT") == nil)
+        #expect(APIClient.httpDate("") == nil)
     }
 }

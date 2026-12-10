@@ -9,6 +9,12 @@ extension Reminder {
 
         if rep.unit == .months, let occurrence = rep.occurrence, let weekday = rep.dayOfWeek {
             var month = calendar.date(from: calendar.dateComponents([.year, .month], from: start)) ?? start
+            // Jump close to the month of `from` first: the months before it have no occurrence after `from`.
+            if let fromMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: from)),
+               let passed = calendar.dateComponents([.month], from: month, to: fromMonth).month, passed / rep.value > 1,
+               let jumped = calendar.date(byAdding: .month, value: (passed / rep.value - 1) * rep.value, to: month) {
+                month = jumped
+            }
             for _ in 0..<2400 {
                 if let target = Self.occurrence(in: month, occurrence, weekday, timeOf: start, calendar), target > from {
                     return target

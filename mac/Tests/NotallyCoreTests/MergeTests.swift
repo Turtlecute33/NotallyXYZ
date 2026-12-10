@@ -89,6 +89,33 @@ import Testing
         #expect(parsed.title == "a/b" && parsed.spans.first?.linkData == nil && parsed.items.first?.order == nil)
     }
 
+    @Test func nullUnknownKeysAndBadColorsAreDropped() throws {
+        let json = #"{"type":"NOTE","color":"red","later":null,"kept":{"a":1}}"#
+        let n = try #require(Payload.decodeNote(id: "x", Data(json.utf8)))
+        #expect(n.color == NoteColor.defaultValue)
+        let extra = try #require(try JSONSerialization.jsonObject(with: n.extra) as? [String: Any])
+        #expect(extra.keys.sorted() == ["kept"])
+        for (color, valid) in [("DEFAULT", true), ("#FAAFA9", true), ("#80faafa9", true), ("#FAAFA", false),
+                               ("FAAFA9", false), ("#+AAFA9", false), ("#ＦAAFA9", false), ("#FAAFA9 ", false)] {
+            #expect(NoteColor.isValid(color) == valid, "\(color)")
+        }
+    }
+
+    // Android `isLightColor()`: WCAG relative luminance over 0.179.
+    @Test func colorContrastMatchesAndroid() {
+        #expect(NoteColor.presets.allSatisfy { NoteColor.isLight($0.hex) })
+        #expect(NoteColor.isLight("#808080"))  // luminance 0.216
+        #expect(!NoteColor.isLight("#6E6E6E"))  // luminance 0.159
+        #expect(!NoteColor.isLight("#1A1B21"))
+    }
+
+    @Test func repetitionValueIsAtLeastOne() throws {
+        let json = #"{"reminders":[{"id":0,"dateTime":1000,"repetition":{"value":0,"unit":"MINUTES"}},{"id":1,"dateTime":1000,"repetition":{"value":-3,"unit":"DAYS"}}]}"#
+        let n = try #require(Payload.decodeNote(id: "x", Data(json.utf8)))
+        #expect(n.reminders.map { $0.repetition?.value } == [1, 1])
+        #expect(n.reminders.allSatisfy { $0.nextNotification() != nil })
+    }
+
     @Test func unsafeAttachmentNamesAreDropped() throws {
         let json = #"{"images":[{"localName":"../x","originalName":"a","mimeType":"image/png"},{"localName":".hidden","mimeType":"image/png"},{"localName":"ok.png","mimeType":"image/png"}],"audios":[{"name":"a\\b","timestamp":1},{"name":"","timestamp":1}]}"#
         let n = try #require(Payload.decodeNote(id: "x", Data(json.utf8)))

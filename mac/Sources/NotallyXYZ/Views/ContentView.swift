@@ -55,11 +55,13 @@ struct SidebarView: View {
             }
         }
         .safeAreaInset(edge: .bottom) { SyncStatusBar().padding(10) }
-        .alert("Rename label", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+        // `presenting`: the closing alert sets `renaming` to nil before the button action runs.
+        .alert("Rename label", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+               presenting: renaming) { old in
             TextField("Name", text: $newName)
             Button("Rename") {
                 let new = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if let old = renaming, model.store?.renameLabel(old, to: new) == true, model.destination == .label(old) {
+                if model.store?.renameLabel(old, to: new) == true, model.destination == .label(old) {
                     model.destination = .label(new)
                 }
             }
@@ -71,12 +73,11 @@ struct SidebarView: View {
             Button("Cancel", role: .cancel) {}
         }
         .confirmationDialog("Delete label “\(deleting ?? "")”? It is removed from all notes. The notes stay.",
-                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+                            presenting: deleting) { value in
             Button("Delete Label", role: .destructive) {
-                if let value = deleting {
-                    model.store?.deleteLabel(value)
-                    if model.destination == .label(value) { model.destination = .notes }
-                }
+                model.store?.deleteLabel(value)
+                if model.destination == .label(value) { model.destination = .notes }
             }
         }
     }

@@ -53,6 +53,8 @@ public enum ListOps {
 
     /// A parent also sets its children. `normalized` sets the parent of a child.
     public static func setChecked(_ items: inout [ListItem], at index: Int, _ checked: Bool, now: Int64 = Note.now()) {
+        // The index of a row can be old: a remote change can make the list shorter meanwhile.
+        guard items.indices.contains(index) else { return }
         let stamp: Int64? = checked ? now : nil
         items[index].checked = checked
         items[index].checkedTimestamp = stamp
@@ -75,14 +77,14 @@ public enum ListOps {
 
     /// Indent or outdent. The first item can never be a child.
     public static func setChild(_ items: inout [ListItem], at index: Int, _ isChild: Bool) {
-        guard index > 0 || !isChild else { return }
+        guard items.indices.contains(index), index > 0 || !isChild else { return }
         items[index].isChild = isChild
     }
 
-    /// Insert a new empty item after `index` (or at the end), like `defaultNewItem`.
+    /// Insert a new empty item after `index` (-1: at the start; nil: at the end), like `defaultNewItem`.
     @discardableResult
     public static func insert(_ items: inout [ListItem], after index: Int?) -> Int {
-        let pos = index.map { $0 + 1 } ?? items.count
+        let pos = max(0, min(index.map { $0 + 1 } ?? items.count, items.count))
         let child = !items.isEmpty && ((pos < items.count && items[pos].isChild) || (pos > 0 && items[pos - 1].isChild))
         items.insert(ListItem(body: "", isChild: child), at: pos)
         return pos
@@ -90,6 +92,7 @@ public enum ListOps {
 
     /// Removes the item; children of a removed parent move to the parent above (or become parents).
     public static func remove(_ items: inout [ListItem], at index: Int) {
+        guard items.indices.contains(index) else { return }
         let wasParent = !items[index].isChild
         items.remove(at: index)
         if wasParent, index == 0, !items.isEmpty { items[0].isChild = false }
@@ -102,15 +105,18 @@ public enum ListOps {
 
     /// Moves a whole group (parent with children) or a single child.
     public static func move(_ items: inout [ListItem], from source: IndexSet, to destination: Int) {
-        guard let first = source.first else { return }
+        guard let first = source.first, let last = source.last, last < items.count else { return }
+        let group = !items[first].isChild
         var moving = IndexSet(source)
-        if !items[first].isChild {
+        if group {
             for c in childIndices(items, ofParent: first) { moving.insert(c) }
         }
         let block = moving.map { items[$0] }
         let before = moving.filter { $0 < destination }.count
         for i in moving.reversed() { items.remove(at: i) }
-        let target = min(max(0, destination - before), items.count)
+        var target = min(max(0, destination - before), items.count)
+        // A group does not go between another parent and its children: they would become its children.
+        if group { while target < items.count && items[target].isChild { target += 1 } }
         items.insert(contentsOf: block, at: target)
         if !items.isEmpty { items[0].isChild = false }
     }

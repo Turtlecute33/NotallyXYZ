@@ -228,6 +228,7 @@ final class AppModel {
         path = []
         Keychain.delete()
         wipeLocalData()
+        ImageCache.clear()
         ReminderScheduler.removeAll()
     }
 
@@ -281,9 +282,13 @@ final class AppModel {
         path = [id]
     }
 
+    /// Also after a 401 or 409 stopped the sync: one more try, and live updates again if it works.
     func syncNow() {
         guard let engine else { return }
-        Task { await engine.sync() }
+        Task {
+            await engine.sync(manual: true)
+            if NSApp?.isActive ?? true { engine.startLive() }
+        }
     }
 
     // MARK: Lifecycle

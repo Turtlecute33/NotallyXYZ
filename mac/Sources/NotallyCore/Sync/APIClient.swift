@@ -177,7 +177,12 @@ public final class APIClient: Sendable {
         var req = try request("PUT", "v1/blobs/\(id)")
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 1800
-        let (data, response) = try await session.upload(for: req, fromFile: file)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.upload(for: req, fromFile: file, delegate: SizeLimit(max: Self.maxResponse))
+        } catch URLError.cancelled where !Task.isCancelled {
+            throw APIError.badResponse  // stopped by SizeLimit
+        }
         try check(response, data)
     }
 
@@ -205,9 +210,24 @@ public final class APIClient: Sendable {
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
     }
 
-    public func listBlobs() async throws -> [BlobInfo] {
+    /// The blobs of the account, and the time of the server from the `Date` header (nil if it is
+    /// missing or not valid).
+    public func listBlobs() async throws -> (blobs: [BlobInfo], serverTime: Date?) {
         struct List: Decodable { let blobs: [BlobInfo] }
-        return try await send(try request("GET", "v1/blobs"), as: List.self).blobs
+        let (data, response) = try await fetch(try request("GET", "v1/blobs"))
+        try check(response, data)
+        guard let list = try? JSONDecoder().decode(List.self, from: data) else { throw APIError.badResponse }
+        let date = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Date").flatMap(Self.httpDate)
+        return (list.blobs, date)
+    }
+
+    /// Reads an HTTP date (IMF-fixdate), for example "Sun, 06 Nov 1994 08:49:37 GMT".
+    static func httpDate(_ text: String) -> Date? {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = TimeZone(identifier: "GMT")
+        format.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        return format.date(from: text)
     }
 
     public func deleteBlob(id: String) async throws {

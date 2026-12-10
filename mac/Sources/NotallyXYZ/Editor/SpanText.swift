@@ -52,7 +52,11 @@ enum SpanText {
             if span.italic { ns.addAttribute(.nxItalic, value: true, range: range) }
             if span.monospace { ns.addAttribute(.nxMono, value: true, range: range) }
             if span.strikethrough { ns.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: range) }
-            if span.link, let data = span.linkData, !data.isEmpty { ns.addAttribute(.link, value: data, range: range) }
+            // Without linkData, the text of the span is the link (NotallyX `applySpans`).
+            if span.link {
+                let url = span.linkData.flatMap { $0.isEmpty ? nil : $0 } ?? (ns.string as NSString).substring(with: range)
+                ns.addAttribute(.link, value: url, range: range)
+            }
         }
     }
 

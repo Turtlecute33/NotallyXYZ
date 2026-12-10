@@ -5,7 +5,8 @@ import SwiftUI
 /// Images, files and audio recordings of a note. Content is decrypted on demand.
 struct AttachmentsView: View {
     let note: Note
-    let onRemove: (String) -> Void
+    /// Nil for a note that cannot change (read only, in the bin): no Remove.
+    let onRemove: ((String) -> Void)?
     @Environment(AppModel.self) private var model
     @State private var viewing: FileAttachment?
 
@@ -46,7 +47,7 @@ struct AttachmentsView: View {
             }
             ForEach(note.audios, id: \.name) { audio in
                 AudioRow(audio: audio).contextMenu {
-                    Button("Remove", role: .destructive) { onRemove(audio.name) }
+                    if let onRemove { Button("Remove", role: .destructive) { onRemove(audio.name) } }
                 }
             }
         }
@@ -56,7 +57,7 @@ struct AttachmentsView: View {
     @ViewBuilder
     private func menu(_ file: FileAttachment) -> some View {
         Button("Open") { open(file) }
-        Button("Remove", role: .destructive) { onRemove(file.localName) }
+        if let onRemove { Button("Remove", role: .destructive) { onRemove(file.localName) } }
     }
 
     private func open(_ file: FileAttachment) {

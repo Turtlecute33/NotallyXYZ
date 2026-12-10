@@ -219,7 +219,8 @@ public final class NoteStore {
     public func attachmentData(_ localName: String) async -> Data? {
         let id = keys.blobID(localName), source = local.blobURL(id), key = keys.encKey
         return await Task.detached {
-            guard let sealed = try? Data(contentsOf: source) else { return nil }
+            // Mapped: the sealed copy does not take memory next to the decrypted one.
+            guard let sealed = try? Data(contentsOf: source, options: .alwaysMapped) else { return nil }
             return try? Seal.open(sealed, key: key, ad: Seal.ad("blob", id))
         }.value
     }

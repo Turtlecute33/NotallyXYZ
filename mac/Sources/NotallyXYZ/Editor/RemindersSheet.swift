@@ -102,7 +102,8 @@ private struct ReminderForm: View {
         switch repeatMode {
         case 1: return Repetition(value: 1, unit: .days)
         case 2: return Repetition(value: 1, unit: .weeks)
-        case 3: return keepMonthlyRule(Repetition(value: 1, unit: .months))
+        // An "nth weekday" rule loads as Custom, so Monthly is a choice to change it.
+        case 3: return Repetition(value: 1, unit: .months)
         case 4: return Repetition(value: 1, unit: .years)
         case 5: return keepMonthlyRule(Repetition(value: value, unit: unit))
         default: return nil

@@ -154,14 +154,21 @@ public enum Seal {
     // MARK: Files
 
     public static func sealFile(from source: URL, to target: URL, key: SymmetricKey, ad: Data) throws {
-        let length = try FileManager.default.attributesOfItem(atPath: source.path)[.size] as? Int ?? 0
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
+        // The size of the opened file. The attributes of a symbolic link give the size of the link.
+        let length = Int(try input.seekToEnd())
+        try input.seek(toOffset: 0)
         let output = try createPrivateFile(target)
         defer { try? output.close() }
-        try sealStream(length: length, key: key, ad: ad, read: { n in
-            try input.read(upToCount: n) ?? Data()
-        }, write: { try output.write(contentsOf: $0) })
+        do {
+            try sealStream(length: length, key: key, ad: ad, read: { n in
+                try input.read(upToCount: n) ?? Data()
+            }, write: { try output.write(contentsOf: $0) })
+        } catch {
+            try? FileManager.default.removeItem(at: target)  // no partial file stays in the blob cache
+            throw error
+        }
     }
 
     public static func openFile(from source: URL, to target: URL, key: SymmetricKey, ad: Data) throws {

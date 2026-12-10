@@ -9,15 +9,19 @@ struct ListEditor: View {
     let fontSize: CGFloat
     @FocusState private var focus: UUID?
 
+    /// Start of the checked section: after the last unchecked group. Another device can store a list
+    /// that is not sorted: its unchecked items stay above, and the list is sorted on the next edit.
     private var firstChecked: Int {
         guard autoSort else { return items.count }
-        return ListOps.groups(items).prefix { !$0[0].checked }.reduce(0) { $0 + $1.count }
+        let groups = ListOps.groups(items)
+        guard let last = groups.lastIndex(where: { !$0[0].checked }) else { return 0 }
+        return groups[...last].reduce(0) { $0 + $1.count }
     }
 
     var body: some View {
         let split = firstChecked
         Section {
-            ForEach(Array(items.enumerated().prefix(split)), id: \.element.id) { row($0.offset) }
+            ForEach(Array(items.enumerated().prefix(split)), id: \.element.id) { row($0.offset, split: split) }
                 .onMove { move($0, $1, offset: 0) }
                 .moveDisabled(!editable)
             if editable {
@@ -31,7 +35,7 @@ struct ListEditor: View {
         }
         if split < items.count {
             Section("\(items.count - split) checked") {
-                ForEach(Array(items.enumerated().dropFirst(split)), id: \.element.id) { row($0.offset) }
+                ForEach(Array(items.enumerated().dropFirst(split)), id: \.element.id) { row($0.offset, split: split) }
                     .onMove { move($0, $1, offset: split) }
                     .moveDisabled(!editable)
             }
@@ -39,7 +43,7 @@ struct ListEditor: View {
     }
 
     @ViewBuilder
-    private func row(_ index: Int) -> some View {
+    private func row(_ index: Int, split: Int) -> some View {
         if index < items.count {
             let item = items[index]
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -68,7 +72,7 @@ struct ListEditor: View {
             .contextMenu {
                 if editable {
                     Button(item.isChild ? "Outdent" : "Indent") { indent(index, !item.isChild) }
-                        .disabled(index == 0 && !item.isChild)
+                        .disabled(!item.isChild && (index == 0 || (autoSort && index == split)))
                     Button("Delete Item", role: .destructive) { remove(index) }
                 }
             }
@@ -100,14 +104,17 @@ struct ListEditor: View {
 
     private func setBody(_ index: Int, _ text: String) {
         guard index < items.count else { return }
-        // A pasted multi-line text becomes several items.
-        let lines = text.components(separatedBy: "\n")
+        // A pasted multi-line text becomes several items. "\r\n" is one line break, not "\r" in the text.
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
         items[index].body = lines[0]
         if lines.count > 1 {
             let extra = lines.dropFirst().map { ListItem(body: $0, isChild: items[index].isChild) }
-            items.insert(contentsOf: extra, at: index + 1)
+            // After the children of a parent, so that they stay its children.
+            let position = index + 1 + (items[index].isChild ? 0 : ListOps.childIndices(items, ofParent: index).count)
+            items.insert(contentsOf: extra, at: position)
+            let last = extra.last?.id
             commit()
-            focus = items[safe: index + extra.count]?.id
+            focus = last
         }
     }
 
@@ -117,12 +124,15 @@ struct ListEditor: View {
     }
 
     private func indent(_ index: Int, _ child: Bool) {
+        // The first checked item would become a child in the unchecked section, like on Android it cannot.
+        if child && autoSort && index == firstChecked { return }
         ListOps.setChild(&items, at: index, child)
         commit()
     }
 
+    /// -1: at the start (the unchecked section is empty).
     private func add(after index: Int) {
-        let position = ListOps.insert(&items, after: index < 0 ? nil : index)
+        let position = ListOps.insert(&items, after: index)
         let id = items[position].id
         commit()
         focus = id

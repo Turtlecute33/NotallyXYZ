@@ -23,6 +23,9 @@ enum ImageCache {
         return image
     }
 
+    /// After a disconnect: no decrypted image stays in memory.
+    static func clear() { cache.removeAllObjects() }
+
     private nonisolated static func thumbnail(_ data: Data, maxPixels: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [

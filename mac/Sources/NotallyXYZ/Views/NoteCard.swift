@@ -18,6 +18,7 @@ struct NoteCard: View {
             if let image {
                 // A 4:3 box sized by the card width; the image is cropped into it.
                 Thumbnail(localName: image.localName, maxPixels: 640)
+                    .id(image.localName)  // a new first image loads again, not the old one
                     .aspectRatio(4 / 3, contentMode: .fit)
                     .frame(maxWidth: .infinity)
                     .overlay(alignment: .topTrailing) {

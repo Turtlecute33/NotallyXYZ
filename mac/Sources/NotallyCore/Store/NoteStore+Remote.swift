@@ -41,8 +41,8 @@ extension NoteStore {
                     held.insert(change.id)
                     continue
                 }
-                conflicts += try apply(kind: change.kind, id: change.id, seq: change.seq, sealed: sealed, row: row,
-                                       unsynced: &unsynced, ops: &ops)
+                conflicts += try apply(kind: change.kind, id: change.id, seq: change.seq, sealed: sealed, plain: plain,
+                                       row: row, unsynced: &unsynced, ops: &ops)
             }
             try local.setCursor(cursor)
         }
@@ -73,7 +73,8 @@ extension NoteStore {
     }
 
     /// One authentic remote version (sealed == nil means deleted). Returns 1 if a conflict copy was made.
-    private func apply(kind: String, id: String, seq: Int64, sealed: Data?, row: LocalStore.Record?,
+    /// `plain`: `sealed` already opened by the caller, so that it is not decrypted twice.
+    private func apply(kind: String, id: String, seq: Int64, sealed: Data?, plain: Data? = nil, row: LocalStore.Record?,
                        unsynced: inout Set<String>, ops: inout [MemoryOp]) throws -> Int {
         let dirty = (row?.dirty ?? 0) > 0
 
@@ -86,7 +87,7 @@ extension NoteStore {
             }
             return 0
         }
-        guard let plain = try? Seal.open(sealed, key: keys.encKey, ad: Seal.ad(kind, id)) else { return 0 }
+        guard let plain = plain ?? (try? Seal.open(sealed, key: keys.encKey, ad: Seal.ad(kind, id))) else { return 0 }
 
         func takeRemote() throws {
             try local.put(.init(kind: kind, id: id, seq: seq, sealed: sealed, deleted: false, dirty: 0, base: sealed))
@@ -110,12 +111,15 @@ extension NoteStore {
             return 0
         }
 
-        // First pull: link an unsynced local note with the same text instead of duplicating it.
+        // First pull: link an unsynced local note with the same text instead of duplicating it. Not a
+        // note open in an editor: the editor would save it again under its old id.
         var mine: Note? = dirty && row?.deleted == false ? notes[id] : nil
         let base: Note? = row?.base.flatMap { try? Seal.open($0, key: keys.encKey, ad: Seal.ad("note", id)) }
             .flatMap { Payload.decodeNote(id: id, $0) }
         var twinned = false
-        if row == nil, let twin = unsynced.first(where: { notes[$0].map { NoteMerge.isTwin($0, remote) } ?? false }) {
+        if row == nil, let twin = unsynced.first(where: {
+            openEditors[$0] == nil && (notes[$0].map { NoteMerge.isTwin($0, remote) } ?? false)
+        }) {
             unsynced.remove(twin)
             try local.deleteRow(kind: "note", id: twin)
             ops.append(.removeNote(twin))

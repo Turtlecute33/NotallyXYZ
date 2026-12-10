@@ -126,8 +126,11 @@ struct KeyBox: View {
             Button(copied ? "Copied" : "Copy") {
                 let pb = NSPasteboard.general
                 let count = pb.prepareForNewContents(with: .currentHostOnly)
-                pb.setString(text, forType: .string)
-                pb.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                // One write: a clipboard manager never sees the key without the concealed mark.
+                let item = NSPasteboardItem()
+                item.setString(text, forType: .string)
+                item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                pb.writeObjects([item])
                 copied = true
                 Task {
                     try? await Task.sleep(for: .seconds(60))

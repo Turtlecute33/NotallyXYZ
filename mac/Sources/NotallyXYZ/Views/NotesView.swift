@@ -165,7 +165,9 @@ struct NotesView: View {
             return notes.map { ($0, $0.nextReminder ?? .distantFuture) }.sorted { $0.1 < $1.1 }.map(\.0)
         }
         let asc = model.sortAscending
-        return notes.sorted { a, b in
+        return notes.sorted { x, y in
+            // Descending swaps the arguments: a negated result would sort a note before itself.
+            let (a, b) = asc ? (x, y) : (y, x)
             let result: Bool
             switch model.sortBy {
             case .modified: result = a.modifiedTimestamp == b.modifiedTimestamp ? a.id < b.id : a.modifiedTimestamp < b.modifiedTimestamp
@@ -177,7 +179,7 @@ struct NotesView: View {
                 result = a.color != b.color ? a.color < b.color
                     : a.timestamp != b.timestamp ? a.timestamp < b.timestamp : a.id < b.id
             }
-            return asc ? result : !result
+            return result
         }
     }
 }
