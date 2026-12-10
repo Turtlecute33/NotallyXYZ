@@ -15,3 +15,19 @@ func TestEnvMiBOverflow(t *testing.T) {
 		t.Errorf("largest value: %d %v", n, err)
 	}
 }
+
+// TRUST_PROXY accepts the usual forms of true and false, and any other value is an error.
+// Before, a value such as "1" turned the proxy support off without a message.
+func TestTrustProxy(t *testing.T) {
+	t.Setenv("SIGNUP_TOKEN", "")
+	for v, want := range map[string]bool{"": false, "false": false, "true": true, "1": true, "TRUE": true} {
+		t.Setenv("TRUST_PROXY", v)
+		if c, err := loadConfig(); err != nil || c.trustProxy != want {
+			t.Errorf("%q: %v %v", v, c.trustProxy, err)
+		}
+	}
+	t.Setenv("TRUST_PROXY", "yes")
+	if _, err := loadConfig(); err == nil {
+		t.Error("yes: no error")
+	}
+}

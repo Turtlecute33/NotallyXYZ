@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
+	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -172,7 +176,7 @@ func TestChanges(t *testing.T) {
 	}
 	_, body := do(t, srv, "GET", "/v1/changes?since=0", tok, nil)
 	ch := changesOf(body)
-	if ch[1]["deleted"] != false || len(ch) != 2 || ch[0]["id"] != idB || ch[1]["id"] != idA || body["seq"].(float64) != 3 {
+	if len(ch) != 2 || ch[1]["deleted"] != false || ch[0]["id"] != idB || ch[1]["id"] != idA || body["seq"].(float64) != 3 {
 		t.Fatalf("pull: %v", body)
 	}
 	if got, _ := base64.StdEncoding.DecodeString(ch[0]["data"].(string)); string(got) != "ciphertext" {
@@ -428,6 +432,11 @@ func TestClientIP(t *testing.T) {
 		{"[::ffff:192.0.2.1]:5", nil, "192.0.2.1"},
 		{"[2001:db8:1:2:3:4:5:6]:5", nil, "2001:db8:1:2::/64"},
 		{"10.0.0.1:5", []string{"198.51.100.1, 198.51.100.2", "spoofed, 203.0.113.9"}, "203.0.113.9"},
+		// Some proxies add the port. A value that is not an address is not used.
+		{"10.0.0.1:5", []string{"203.0.113.9:443"}, "203.0.113.9"},
+		{"10.0.0.1:5", []string{"[2001:db8:1:2:3:4:5:6]:443"}, "2001:db8:1:2::/64"},
+		{"10.0.0.1:5", []string{""}, "10.0.0.1"},
+		{"10.0.0.1:5", []string{strings.Repeat("x", 100)}, "10.0.0.1"},
 	} {
 		r := httptest.NewRequest("GET", "/", nil)
 		r.RemoteAddr = c.remote
@@ -512,5 +521,163 @@ func TestLostBlobRepairKeepsNewUpload(t *testing.T) {
 	}
 	if err := s.DeleteLostBlob(acct, idA); err != nil || s.BlobExists(acct, idA) {
 		t.Fatalf("entry of a lost file kept: %v", err)
+	}
+}
+
+func newTestStore(t *testing.T) (*Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	s, err := openStore(filepath.Join(dir, "db"), filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	s.CreateAccount(make([]byte, 32), 0)
+	acct, _ := s.Lookup(make([]byte, 32))
+	return s, acct
+}
+
+// A batch whose body arrives after the write timeout still gets its response. Before, the
+// server stored the changes, but the write deadline had ended, so the client got no results.
+func TestSlowChangesBody(t *testing.T) {
+	dir := t.TempDir()
+	store, err := openStore(filepath.Join(dir, "db"), filepath.Join(dir, "blobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(newAPI(config{dataDir: dir, signupToken: invite}, store).routes())
+	srv.Config.ReadTimeout = 300 * time.Millisecond
+	srv.Config.WriteTimeout = 300 * time.Millisecond
+	srv.Start()
+	t.Cleanup(func() { srv.Close(); store.Close() })
+	tok := signup(t, srv)
+	pr, pw := io.Pipe()
+	go func() {
+		pw.Write([]byte(`{"changes":[`))
+		time.Sleep(600 * time.Millisecond)
+		pw.Write([]byte(`{"kind":"note","id":"` + idA + `","base":0,"data":"eA=="}]}`))
+		pw.Close()
+	}()
+	req, _ := http.NewRequest("POST", srv.URL+"/v1/changes", pr)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("no response: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+
+// A body over the limit gets 413 from its Content-Length, before the server reads it.
+func TestChangesTooLarge(t *testing.T) {
+	srv := newTestServer(t, nil)
+	tok := signup(t, srv)
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(conn, "POST /v1/changes HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n", tok, maxRequestBytes+1)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 413 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+}
+
+// A page has at most maxBytes of data, or one larger record. Before, the check came before
+// the next record, so a page could have almost twice the limit.
+func TestChangesPageBytes(t *testing.T) {
+	s, acct := newTestStore(t)
+	if _, err := s.Apply(acct, []ChangeIn{{Kind: "note", ID: idA, Data: make([]byte, 60)},
+		{Kind: "note", ID: idB, Data: make([]byte, 60)}}, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		since    uint64
+		maxBytes int
+		n        int
+		last     uint64
+		more     bool
+	}{
+		{0, 100, 1, 1, true},
+		{0, 50, 1, 1, true}, // a record larger than the limit comes alone
+		{0, 120, 2, 2, false},
+		{1, 100, 1, 2, false},
+	} {
+		ch, last, more, err := s.Changes(acct, c.since, 10, c.maxBytes)
+		if err != nil || len(ch) != c.n || last != c.last || more != c.more {
+			t.Errorf("since %d, max %d: %d changes, seq %d, more %v, %v", c.since, c.maxBytes, len(ch), last, more, err)
+		}
+	}
+}
+
+// A Content-Length close to the int64 maximum must not overflow the quota check. Before, the
+// sum became negative and passed, so the upload was written to the disk without a limit.
+func TestBlobQuotaOverflow(t *testing.T) {
+	s, acct := newTestStore(t)
+	if err := s.PutBlob(acct, idA, 6, strings.NewReader("sealed"), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBlob(acct, idB, math.MaxInt64-1, strings.NewReader("x"), 1000); err != errQuota {
+		t.Fatalf("huge size: %v", err)
+	}
+}
+
+// Uploads in progress count against the quota, so that parallel uploads cannot write more
+// than the quota to the disk.
+func TestBlobQuotaParallel(t *testing.T) {
+	s, acct := newTestStore(t)
+	pr, pw := io.Pipe()
+	done := make(chan error)
+	go func() { done <- s.PutBlob(acct, idA, 600, pr, 1000) }()
+	pw.Write(make([]byte, 1)) // returns when the upload reads, after its quota check
+	if err := s.PutBlob(acct, idB, 600, bytes.NewReader(make([]byte, 600)), 1000); err != errQuota {
+		t.Fatalf("second upload: %v", err)
+	}
+	pw.Write(make([]byte, 599))
+	pw.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutBlob(acct, idB, 400, bytes.NewReader(make([]byte, 400)), 1000); err != nil {
+		t.Fatalf("upload within the quota: %v", err)
+	}
+	if err := s.PutBlob(acct, "00000000000000000000000000000000", 1, strings.NewReader("x"), 1000); err != errQuota {
+		t.Fatalf("upload over the quota: %v", err)
+	}
+}
+
+// A client that sends less than it announced gets 400, and the server logs nothing: the error
+// of a broken connection can hold the client address, and logs must not have addresses.
+func TestBlobUploadBroken(t *testing.T) {
+	srv := newTestServer(t, nil)
+	tok := signup(t, srv)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "PUT /v1/blobs/%s HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Length: 100\r\n\r\nshort", idA, tok)
+	conn.(*net.TCPConn).CloseWrite()
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 400 || logs.Len() != 0 {
+		t.Fatalf("status %d, log %q", resp.StatusCode, logs.String())
+	}
+	if code, _ := do(t, srv, "GET", "/v1/blobs/"+idA, tok, nil); code != 404 {
+		t.Fatalf("incomplete blob stored: %d", code)
 	}
 }

@@ -3,6 +3,7 @@ package seal
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"strings"
@@ -71,6 +72,26 @@ func TestSealRoundTrip(t *testing.T) {
 			if _, err := Open(enc, ad, s[:1+32+ChunkSize+TagSize]); err == nil {
 				t.Fatal("truncation accepted")
 			}
+		}
+	}
+}
+
+// Open rejects a length that does not fit and padding that is not zero (PROTOCOL.md §4).
+func TestOpenRejectsBadPadding(t *testing.T) {
+	enc, salt, ad := make([]byte, 32), make([]byte, 32), AD("note", "00112233445566778899aabbccddeeff")
+	for _, c := range []struct {
+		length uint64
+		at     int // index of a non-zero padding byte, or 0
+	}{{1, 0}, {1, 255}, {1, 9}, {248, 0}, {249, 0}} {
+		p := make([]byte, MinPadded)
+		binary.BigEndian.PutUint64(p, c.length)
+		if c.at > 0 {
+			p[c.at] = 1
+		}
+		s := aead(enc, salt).Seal(append([]byte{Version}, salt...), nonce(0, true), p, ad)
+		_, err := Open(enc, ad, s)
+		if ok := c.at == 0 && c.length <= MinPadded-8; ok != (err == nil) {
+			t.Errorf("length %d, non-zero byte at %d: %v", c.length, c.at, err)
 		}
 	}
 }

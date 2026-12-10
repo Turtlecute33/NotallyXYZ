@@ -16,11 +16,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -68,9 +70,12 @@ func main() {
 			fail(err)
 		}
 	}
-	var labels []json.RawMessage
-	var blobNames []string
-	notes, skipped, failed := 0, 0, 0
+	// A change during the export can put a newer version of a record on a later page.
+	// Keep only the newest version of each record.
+	notes := map[string][]string{} // note id -> attachment names
+	labels := map[string]json.RawMessage{}
+	var labelIDs []string // in the order of the first version
+	skipped, failed := 0, 0
 	for since, more := uint64(0), true; more; {
 		var page struct {
 			Changes []change `json:"changes"`
@@ -83,7 +88,7 @@ func main() {
 		for _, ch := range page.Changes {
 			// The server can send anything: the id becomes a file name, and only the
 			// sealed data says if a change is a deletion.
-			if !validID(ch.ID) {
+			if !validID(ch.ID) || ch.Kind != "note" && ch.Kind != "label" {
 				skipped++
 				continue
 			}
@@ -96,22 +101,37 @@ func main() {
 				Deleted bool   `json:"deleted"`
 				Value   string `json:"value"`
 			}
-			if json.Unmarshal(plain, &p) == nil && p.Deleted {
+			jsonErr := json.Unmarshal(plain, &p)
+			notePath := filepath.Join(*out, "notes", ch.ID+".json")
+			if jsonErr == nil && p.Deleted {
+				// Remove a version from an earlier page.
+				if _, ok := notes[ch.ID]; ok && ch.Kind == "note" {
+					if err := os.Remove(notePath); err != nil {
+						fail(err)
+					}
+					delete(notes, ch.ID)
+				}
+				if ch.Kind == "label" {
+					delete(labels, ch.ID)
+				}
 				continue
 			}
 			switch ch.Kind {
 			case "note":
-				notes++
-				if err := os.WriteFile(filepath.Join(*out, "notes", ch.ID+".json"), plain, 0o600); err != nil {
+				if err := os.WriteFile(notePath, plain, 0o600); err != nil {
 					fail(err)
 				}
-				blobNames = append(blobNames, attachmentNames(plain)...)
+				notes[ch.ID] = attachmentNames(plain)
 			case "label":
-				if seal.LabelID(keys.IDKey, p.Value) != ch.ID {
+				// labels.json must stay valid JSON.
+				if jsonErr != nil || seal.LabelID(keys.IDKey, p.Value) != ch.ID {
 					skipped++
 					continue
 				}
-				labels = append(labels, plain)
+				if _, ok := labels[ch.ID]; !ok {
+					labelIDs = append(labelIDs, ch.ID)
+				}
+				labels[ch.ID] = plain
 			}
 		}
 		if page.More && page.Seq <= since {
@@ -119,12 +139,28 @@ func main() {
 		}
 		since, more = page.Seq, page.More
 	}
-	raw, _ := json.MarshalIndent(labels, "", "  ")
+	labelList := []json.RawMessage{}
+	for _, id := range labelIDs {
+		if l, ok := labels[id]; ok {
+			labelList = append(labelList, l)
+		}
+	}
+	raw, err := json.MarshalIndent(labelList, "", "  ")
+	if err != nil {
+		fail(err)
+	}
 	if err := os.WriteFile(filepath.Join(*out, "labels.json"), raw, 0o600); err != nil {
 		fail(err)
 	}
+	// Notes can share an attachment, for example a conflict copy: download it once.
+	names := map[string]bool{}
+	for _, list := range notes {
+		for _, name := range list {
+			names[name] = true
+		}
+	}
 	files := 0
-	for _, name := range blobNames {
+	for _, name := range slices.Sorted(maps.Keys(names)) {
 		if !safeName(name) {
 			fmt.Fprintf(os.Stderr, "attachment %q: not a safe file name\n", name)
 			failed++
@@ -147,7 +183,7 @@ func main() {
 		}
 		files++
 	}
-	fmt.Printf("%d notes, %d labels, %d attachments, %d records rejected (not decryptable or invalid)\n", notes, len(labels), files, skipped)
+	fmt.Printf("%d notes, %d labels, %d attachments, %d records rejected (not decryptable or invalid)\n", len(notes), len(labelList), files, skipped)
 	if skipped > 0 || failed > 0 {
 		fail(fmt.Errorf("the export is not complete: %d records rejected, %d attachments failed", skipped, failed))
 	}

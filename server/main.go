@@ -34,9 +34,11 @@ func loadConfig() (config, error) {
 		listen:      env("LISTEN_ADDR", ":8080"),
 		dataDir:     env("DATA_DIR", "/data"),
 		signupToken: os.Getenv("SIGNUP_TOKEN"),
-		trustProxy:  env("TRUST_PROXY", "false") == "true",
 	}
 	var err error
+	if c.trustProxy, err = strconv.ParseBool(env("TRUST_PROXY", "false")); err != nil {
+		return c, errors.New("TRUST_PROXY must be true or false")
+	}
 	if c.maxBlobBytes, err = envMiB("MAX_BLOB_MB", 100); err != nil {
 		return c, err
 	}

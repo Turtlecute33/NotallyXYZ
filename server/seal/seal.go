@@ -1,9 +1,8 @@
 // Package seal is the reference implementation of the client crypto in PROTOCOL.md.
-// The server does not use it; it exists for tests and test vectors.
+// The server does not use it. The desktop app, nxyz-export and the test vectors use it.
 package seal
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
@@ -154,7 +153,8 @@ func Seal(encKey, salt, ad, m []byte) []byte {
 	binary.BigEndian.PutUint64(p, uint64(len(m)))
 	copy(p[8:], m)
 	g := aead(encKey, salt)
-	out := append([]byte{Version}, salt...)
+	out := append(make([]byte, 0, SealedSize(len(m))), Version)
+	out = append(out, salt...)
 	n := (t + ChunkSize - 1) / ChunkSize
 	for i := 0; i < n; i++ {
 		end := min((i+1)*ChunkSize, t)
@@ -169,26 +169,30 @@ func Open(encKey, ad, sealed []byte) ([]byte, error) {
 	}
 	g := aead(encKey, sealed[1:1+SaltSize])
 	body := sealed[1+SaltSize:]
-	var p []byte
+	p := make([]byte, 0, len(body)) // the plaintext is shorter: no copy while it grows
 	for i := 0; len(body) > 0; i++ {
 		size := min(len(body), ChunkSize+TagSize)
 		last := len(body) == size
 		if size <= TagSize {
 			return nil, ErrInvalid
 		}
-		plain, err := g.Open(nil, nonce(i, last), body[:size], ad)
-		if err != nil {
+		var err error
+		if p, err = g.Open(p, nonce(i, last), body[:size], ad); err != nil {
 			return nil, ErrInvalid
 		}
-		p = append(p, plain...)
 		body = body[size:]
 	}
 	if len(p) < 8 {
 		return nil, ErrInvalid
 	}
 	n := binary.BigEndian.Uint64(p)
-	if n > uint64(len(p)-8) || !bytes.Equal(p[8+n:], make([]byte, len(p)-8-int(n))) {
+	if n > uint64(len(p)-8) {
 		return nil, ErrInvalid
+	}
+	for _, b := range p[8+n:] {
+		if b != 0 {
+			return nil, ErrInvalid
+		}
 	}
 	return p[8 : 8+n], nil
 }

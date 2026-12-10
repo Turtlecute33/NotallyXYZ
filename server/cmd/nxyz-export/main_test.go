@@ -30,7 +30,8 @@ func TestMain(m *testing.M) {
 var testKey = make([]byte, 32)
 
 // export runs the tool against a server that answers GET /v1/changes with pages and
-// GET /v1/blobs/{id} with blobs. It returns the exit code, stderr and the output directory.
+// GET /v1/blobs/{id} with blobs. It returns the exit code, the output of the tool (stdout and
+// stderr) and the output directory.
 func export(t *testing.T, changes func(since string) any, blobs map[string][]byte) (int, string, string) {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,13 +57,13 @@ func export(t *testing.T, changes func(since string) any, blobs map[string][]byt
 	cmd := exec.CommandContext(ctx, os.Args[0], "-server", srv.URL, "-out", out)
 	cmd.Env = append(os.Environ(), "NXYZ_EXPORT_MAIN=1")
 	cmd.Stdin = strings.NewReader(seal.FormatKey(testKey) + "\n")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
 	_ = cmd.Run()
 	if ctx.Err() != nil {
 		t.Error("the export did not end")
 	}
-	return cmd.ProcessState.ExitCode(), stderr.String(), out
+	return cmd.ProcessState.ExitCode(), output.String(), out
 }
 
 func sealed(kind, id string, plain string) []byte {
@@ -114,6 +115,60 @@ func TestExport(t *testing.T) {
 	huge := []byte(`{"changes":[],"seq":1,"more":false` + strings.Repeat(" ", 65<<20) + `}`)
 	if code, stderr, _ := export(t, func(string) any { return huge }, nil); code != 1 || !strings.Contains(stderr, "too large") {
 		t.Errorf("response over the limit: exit %d: %s", code, stderr)
+	}
+}
+
+// A change during the export puts a newer version of a record on a later page. The export has
+// only the newest version: no deleted note, no label twice. An attachment of two notes is
+// downloaded once.
+func TestExportNewestVersion(t *testing.T) {
+	keys := seal.DeriveKeys(testKey)
+	work := seal.LabelID(keys.IDKey, "work")
+	blobID := seal.BlobID(keys.IDKey, "a.jpg")
+	const noteB, noteC = "fedcba9876543210fedcba9876543210", "00000000000000000000000000000001"
+	pages := func(since string) any {
+		if since == "0" {
+			return testPage{[]change{
+				{"note", noteID, sealed("note", noteID, `{"images":[{"localName":"gone.jpg"}]}`)},
+				{"note", noteB, sealed("note", noteB, `{"images":[{"localName":"a.jpg"}]}`)},
+				{"label", work, sealed("label", work, `{"value":"work","order":1}`)},
+			}, 3, true}
+		}
+		return testPage{[]change{
+			{"note", noteID, sealed("note", noteID, `{"v":1,"deleted":true}`)},
+			{"label", work, sealed("label", work, `{"value":"work","order":2}`)},
+			{"note", noteC, sealed("note", noteC, `{"title":"(conflict)","images":[{"localName":"a.jpg"}]}`)},
+		}, 6, false}
+	}
+	// gone.jpg is not on the server: the export fails if it tries to download it.
+	code, output, out := export(t, pages, map[string][]byte{blobID: sealed("blob", blobID, "image")})
+	if code != 0 || !strings.Contains(output, "2 notes, 1 labels, 1 attachments") {
+		t.Fatalf("exit %d: %s", code, output)
+	}
+	if _, err := os.Stat(filepath.Join(out, "notes", noteID+".json")); !os.IsNotExist(err) {
+		t.Errorf("deleted note exported: %v", err)
+	}
+	var labels []struct{ Order int }
+	if b, _ := os.ReadFile(filepath.Join(out, "labels.json")); json.Unmarshal(b, &labels) != nil || len(labels) != 1 || labels[0].Order != 2 {
+		t.Errorf("labels.json: %s", b)
+	}
+}
+
+// labels.json is always a JSON array. Before, it was null with no labels, and an empty file
+// when a label did not have JSON.
+func TestExportLabelsFile(t *testing.T) {
+	empty := seal.LabelID(seal.DeriveKeys(testKey).IDKey, "")
+	for _, c := range []struct {
+		changes []change
+		code    int
+	}{
+		{nil, 0},
+		{[]change{{"label", empty, sealed("label", empty, "not json")}}, 1},
+	} {
+		code, output, out := export(t, func(string) any { return testPage{c.changes, 1, false} }, nil)
+		if b, _ := os.ReadFile(filepath.Join(out, "labels.json")); code != c.code || string(b) != "[]" {
+			t.Errorf("exit %d, labels.json %q: %s", code, b, output)
+		}
 	}
 }
 

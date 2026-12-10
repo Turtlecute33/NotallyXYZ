@@ -21,6 +21,7 @@ var (
 	errAccountsMax = errors.New("accounts_limit")
 	errNotFound    = errors.New("not_found")
 	errCursorAhead = errors.New("cursor_ahead")
+	errUpload      = errors.New("upload_incomplete") // the request body ended early or failed
 )
 
 var (
@@ -41,6 +42,7 @@ type Store struct {
 
 	mu      sync.Mutex
 	waiters map[string]chan struct{}
+	uploads map[string]int64 // bytes of the blob uploads in progress, per account
 }
 
 type Change struct {
@@ -98,7 +100,7 @@ func openStore(dbPath, blobDir string) (*Store, error) {
 	for _, f := range tmp {
 		_ = os.Remove(f)
 	}
-	return &Store{db: db, blobDir: blobDir, waiters: map[string]chan struct{}{}}, nil
+	return &Store{db: db, blobDir: blobDir, waiters: map[string]chan struct{}{}, uploads: map[string]int64{}}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -225,13 +227,18 @@ func (s *Store) Changes(acct string, since uint64, limit int, maxBytes int) ([]C
 		recs := b.Bucket(bucketRecords)
 		c := b.Bucket(bucketLog).Cursor()
 		for k, v := c.Seek(putU64(since + 1)); k != nil; k, v = c.Next() {
-			if len(out) >= limit || (len(out) > 0 && total >= maxBytes) {
+			if len(out) >= limit {
 				more = true
 				break
 			}
 			rec := recs.Get(v)
 			if len(rec) < 9 {
 				continue
+			}
+			// A page has at most maxBytes of data, or one larger record.
+			if len(out) > 0 && total+len(rec)-9 > maxBytes {
+				more = true
+				break
 			}
 			kind, id := splitKey(v)
 			ch := Change{Kind: kind, ID: id, Seq: u64(k)}
@@ -382,9 +389,11 @@ func (s *Store) PutBlob(acct, id string, size int64, r io.Reader, maxAccountByte
 		if err != nil {
 			return err
 		}
-		if info.Bytes+size > maxAccountBytes {
+		// Uploads in progress count too, so that parallel uploads cannot fill the disk.
+		if !s.reserve(acct, size, maxAccountBytes-info.Bytes) {
 			return errQuota
 		}
+		defer s.unreserve(acct, size)
 	}
 	dir := filepath.Join(s.blobDir, acct)
 	if _, err := os.Stat(dir); err != nil {
@@ -401,9 +410,10 @@ func (s *Store) PutBlob(acct, id string, size int64, r io.Reader, maxAccountByte
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	n, err := io.Copy(tmp, io.LimitReader(r, size+1))
-	if err == nil && n != size {
-		err = io.ErrUnexpectedEOF
+	body := &bodyReader{r: r}
+	n, err := io.Copy(tmp, io.LimitReader(body, size+1))
+	if body.err != nil || err == nil && n != size {
+		err = errUpload
 	}
 	if err == nil {
 		err = tmp.Sync()
@@ -444,6 +454,40 @@ func (s *Store) PutBlob(acct, id string, size int64, r io.Reader, maxAccountByte
 		return meta.Put(keyBytes, putU64(uint64(used)))
 	})
 	return err
+}
+
+// bodyReader keeps the read error of a request body, so that PutBlob can tell it from a
+// disk error.
+type bodyReader struct {
+	r   io.Reader
+	err error
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	if err != nil && err != io.EOF {
+		b.err = err
+	}
+	return n, err
+}
+
+// reserve adds size to the uploads in progress of acct, if all of them fit in free bytes.
+func (s *Store) reserve(acct string, size, free int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if size > free-s.uploads[acct] {
+		return false
+	}
+	s.uploads[acct] += size
+	return true
+}
+
+func (s *Store) unreserve(acct string, size int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.uploads[acct] -= size; s.uploads[acct] == 0 {
+		delete(s.uploads, acct)
+	}
 }
 
 // syncDir writes the entries of dir (a new file name) to the disk.

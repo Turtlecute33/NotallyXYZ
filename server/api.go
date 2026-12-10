@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -110,6 +109,9 @@ func (a *api) internalError(w http.ResponseWriter, op string, err error) {
 		writeError(w, http.StatusNotFound, "not_found")
 	case errors.Is(err, errCursorAhead):
 		writeError(w, http.StatusConflict, "cursor_ahead")
+	case errors.Is(err, errUpload):
+		// Not logged: the error of a broken connection can hold the client address.
+		writeError(w, http.StatusBadRequest, "bad_request")
 	default:
 		log.Printf("%s: %v", op, err)
 		writeError(w, http.StatusInternalServerError, "internal")
@@ -119,26 +121,36 @@ func (a *api) internalError(w http.ResponseWriter, op string, err error) {
 // clientIP is used only for the in-memory failure counter. It is never logged or stored.
 // An IPv6 address counts as its /64 network, because one host can use all of it.
 func (a *api) clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
+	ip, ok := parseIP(r.RemoteAddr)
 	if a.cfg.trustProxy {
 		// The proxy appends the address that it sees: use the last value of the last line.
+		// A value that is not an address is not used, so that a key is always short.
 		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
 			parts := strings.Split(xff[len(xff)-1], ",")
-			host = strings.TrimSpace(parts[len(parts)-1])
+			if p, pok := parseIP(strings.TrimSpace(parts[len(parts)-1])); pok {
+				ip, ok = p, true
+			}
 		}
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return host
+	if !ok {
+		return r.RemoteAddr
 	}
 	if ip = ip.Unmap(); ip.Is6() {
 		p, _ := ip.WithZone("").Prefix(64)
 		return p.String()
 	}
 	return ip.String()
+}
+
+// parseIP parses an address with or without a port.
+func parseIP(s string) (netip.Addr, bool) {
+	if ip, err := netip.ParseAddr(s); err == nil {
+		return ip, true
+	}
+	if ap, err := netip.ParseAddrPort(s); err == nil {
+		return ap.Addr(), true
+	}
+	return netip.Addr{}, false
 }
 
 // tokenHash parses "Authorization: Bearer <base64url 32 bytes>" and returns SHA-256 of the token.
@@ -362,8 +374,6 @@ func (a *api) getChanges(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acct := account(r)
-	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(wait)*time.Second + ioTimeout))
 
 	// Register before reading, so that a change between read and wait is not missed.
 	woken := a.store.wait(acct)
@@ -385,6 +395,8 @@ func (a *api) getChanges(w http.ResponseWriter, r *http.Request) {
 		changes, last, more, err = a.store.Changes(acct, uint64(since), int(limit), maxPageBytes)
 	}
 	defer a.release()
+	// The wait for the change and for a slot does not shorten the time to write the page.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(ioTimeout))
 	if err != nil {
 		a.internalError(w, "changes", err)
 		return
@@ -396,9 +408,14 @@ func (a *api) getChanges(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) postChanges(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength > maxRequestBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large")
+		return
+	}
 	// A large batch on a slow link takes longer than ioTimeout. Read it before taking a slot,
 	// so that a slow client cannot hold one.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(30 * time.Minute))
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
 	if err != nil {
 		var tooBig *http.MaxBytesError
@@ -409,17 +426,21 @@ func (a *api) postChanges(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	r.Body = io.NopCloser(bytes.NewReader(data))
 	if !a.acquire(r) {
 		return
 	}
 	defer a.release()
+	// The write deadline started with the request. The results get the full time after the body.
+	_ = rc.SetWriteDeadline(time.Now().Add(ioTimeout))
 	var body struct {
 		Changes changeList `json:"changes"`
 	}
-	if !decodeJSON(w, r, &body) {
+	// Unmarshal uses data in place. A Decoder would hold a second copy of the body.
+	if json.Unmarshal(data, &body) != nil {
+		writeError(w, http.StatusBadRequest, "bad_request")
 		return
 	}
+	data = nil // free the body: Apply needs only the decoded changes
 	if len(body.Changes) == 0 || len(body.Changes) > maxChangesPerReq {
 		writeError(w, http.StatusBadRequest, "bad_request")
 		return
