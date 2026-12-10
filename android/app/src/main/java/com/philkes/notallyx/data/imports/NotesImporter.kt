@@ -12,6 +12,7 @@ import com.philkes.notallyx.data.imports.google.GoogleKeepImporter
 import com.philkes.notallyx.data.imports.json.JsonImporter
 import com.philkes.notallyx.data.imports.quillpad.QuillpadImporter
 import com.philkes.notallyx.data.imports.txt.PlainTextImporter
+import com.philkes.notallyx.data.model.Attachment
 import com.philkes.notallyx.data.model.Audio
 import com.philkes.notallyx.data.model.FileAttachment
 import com.philkes.notallyx.data.model.Label
@@ -26,6 +27,9 @@ import com.philkes.notallyx.utils.NoteSplitUtils
 import com.philkes.notallyx.utils.backup.importAudio
 import com.philkes.notallyx.utils.backup.importFile
 import com.philkes.notallyx.utils.backup.importImage
+import com.philkes.notallyx.utils.cancelPinAndReminders
+import com.philkes.notallyx.utils.deleteAttachments
+import com.philkes.notallyx.utils.pinAndScheduleReminders
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -100,6 +104,7 @@ class NotesImporter(private val app: Application, private val database: NotallyD
             var insertedCount = 0
             var corruptedCount = 0
             val totalCandidates = notes.size
+            val skippedAttachments = ArrayList<Attachment>()
             notes.forEach { note ->
                 val dup = findDuplicateId(note)
                 if (dup == null) {
@@ -120,8 +125,16 @@ class NotesImporter(private val app: Application, private val database: NotallyD
                         )
                         corruptedCount++
                     }
+                } else {
+                    skippedAttachments.addAll(note.images + note.files + note.audios)
                 }
             }
+            // The files of a skipped duplicate were copied too: remove the ones no note uses.
+            app.deleteAttachments(skippedAttachments)
+            // As after a backup import: the imported reminders and status bar notes are set.
+            val notesToRemind = dao.getAllWithRemindersOrPinned()
+            app.cancelPinAndReminders(notesToRemind)
+            app.pinAndScheduleReminders(notesToRemind)
             progress?.value = ImportProgress(inProgress = false)
             return ImportResult(
                 inserted = insertedCount,

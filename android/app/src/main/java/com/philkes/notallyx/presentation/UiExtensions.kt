@@ -194,10 +194,12 @@ fun Editable.removeSelectionFromSpans(
             selectionStart > spanStart && selectionEnd < spanEnd -> {
                 // Remove the original span
                 removeSpan(span)
-                // Reapply two new spans: one for the part before the selection, and one for the
-                // part after
+                // Reapply two spans: one for the part before the selection, and one for the
+                // part after. One span object has only one range, so the second is a copy.
                 setSpan(span, spanStart, selectionStart, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                setSpan(span, selectionEnd, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                span.copy()?.let {
+                    setSpan(it, selectionEnd, spanEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
             // Case 3: Selection overlaps the start of the span (trim the span)
             selectionStart <= spanStart && selectionEnd < spanEnd -> {
@@ -212,6 +214,21 @@ fun Editable.removeSelectionFromSpans(
         }
     }
 }
+
+/** A new span with the same style, or null for a span that a note does not keep. */
+private fun CharacterStyle.copy(): CharacterStyle? =
+    when (this) {
+        is StyleSpan ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                StyleSpan(style, fontWeightAdjustment)
+            } else {
+                StyleSpan(style)
+            }
+        is URLSpan -> URLSpan(url)
+        is TypefaceSpan -> family?.let { TypefaceSpan(it) }
+        is StrikethroughSpan -> StrikethroughSpan()
+        else -> null
+    }
 
 private fun Spannable.setSpan(span: Any, start: Int, end: Int) {
     if (end <= length) {
@@ -364,9 +381,13 @@ fun StylableEditTextWithHistory.createTextWatcherWithHistory(
 ) =
     object : TextWatcher {
         private lateinit var stateBefore: EditTextState
+        // The plain text before: the text of a large stateBefore is compressed.
+        private var textBefore = ""
 
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
-            stateBefore = EditTextState(getTextClone(), selectionStart)
+            val clone = getTextClone()
+            textBefore = clone.toString()
+            stateBefore = EditTextState(clone, selectionStart)
         }
 
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
@@ -375,7 +396,7 @@ fun StylableEditTextWithHistory.createTextWatcherWithHistory(
 
         override fun afterTextChanged(s: Editable?) {
             val textAfter = requireNotNull(s, { "afterTextChanged: Editable is null" }).clone()
-            if (textAfter.hasNotChanged(stateBefore.getEditableText())) {
+            if (textAfter.hasNotChanged(textBefore)) {
                 return
             }
             updateModel.invoke(textAfter)
@@ -390,7 +411,7 @@ fun StylableEditTextWithHistory.createTextWatcherWithHistory(
         }
     }
 
-fun Editable.hasNotChanged(before: Editable): Boolean {
+fun Editable.hasNotChanged(before: CharSequence): Boolean {
     return toString() == before.toString() && getSpans<SuggestionSpan>().isNotEmpty()
 }
 

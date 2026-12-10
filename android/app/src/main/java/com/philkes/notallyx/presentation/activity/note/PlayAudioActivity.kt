@@ -30,7 +30,6 @@ import com.philkes.notallyx.utils.getUriForFile
 import com.philkes.notallyx.utils.wrapWithChooser
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.text.DateFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -233,12 +232,12 @@ class PlayAudioActivity : LockedActivity<ActivityPlayAudioBinding>() {
                 val audioRoot = application.getCurrentAudioDirectory()
                 val file = if (audioRoot != null) File(audioRoot, audio.name) else null
                 if (file != null && file.exists()) {
-                    val output = contentResolver.openOutputStream(uri) as FileOutputStream
-                    output.channel.truncate(0)
-                    val input = FileInputStream(file)
-                    input.copyTo(output)
-                    input.close()
-                    output.close()
+                    // "wt" empties a file that is there. Not every document provider gives a
+                    // FileOutputStream that can be truncated.
+                    val output =
+                        runCatching { contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+                            ?: contentResolver.openOutputStream(uri)
+                    output?.use { stream -> FileInputStream(file).use { it.copyTo(stream) } }
                 }
             }
             Toast.makeText(this@PlayAudioActivity, R.string.saved_to_device, Toast.LENGTH_LONG)

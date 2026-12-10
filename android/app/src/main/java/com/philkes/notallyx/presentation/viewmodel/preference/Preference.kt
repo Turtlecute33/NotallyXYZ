@@ -42,48 +42,36 @@ abstract class BasePreference<T>(
     val titleResId: Int? = null,
 ) {
     private var dataFlow: MutableStateFlow<T>? = null
-    private var isCached = false
-    private var cachedValue: T? = null
+
+    /** The value and whether it is cached are in one field: threads read and write it at once. */
+    @Volatile private var cached: Cached<T>? = null
+
+    private class Cached<T>(val value: T)
 
     val value: T
-        get() {
-            if (!isCached) {
-                cachedValue = getValue(sharedPreferences)
-                isCached = true
-            }
-            @Suppress("UNCHECKED_CAST")
-            return cachedValue as T
-        }
+        get() = (cached ?: Cached(getValue(sharedPreferences)).also { cached = it }).value
 
     protected abstract fun getValue(sharedPreferences: SharedPreferences): T
 
     val flow: StateFlow<T>
-        get() {
-            if (dataFlow == null) {
-                dataFlow = MutableStateFlow(value)
-            }
-            return dataFlow!!.asStateFlow()
-        }
+        get() = getData().asStateFlow()
 
+    /** Synchronized: two threads must not make two flows, the observers of one would miss saves. */
+    @Synchronized
     fun getData(): MutableStateFlow<T> {
-        if (dataFlow == null) {
-            dataFlow = MutableStateFlow(value)
-        }
-        return dataFlow!!
+        return dataFlow ?: MutableStateFlow(value).also { dataFlow = it }
     }
 
     internal fun save(value: T) {
         sharedPreferences.edit(true) { put(value) }
-        cachedValue = value
-        isCached = true
+        cached = Cached(value)
         getData().value = value
     }
 
     protected abstract fun SharedPreferences.Editor.put(value: T)
 
     fun refresh() {
-        isCached = false
-        cachedValue = null
+        cached = null
         getData().value = value
     }
 
@@ -271,12 +259,26 @@ class ByteArrayPreference(
 ) : BasePreference<ByteArray?>(sharedPreferences, defaultValue, titleResId) {
 
     override fun getValue(sharedPreferences: SharedPreferences): ByteArray? {
-        return sharedPreferences.getString(key, null)?.toPreservedByteArray ?: defaultValue
+        return sharedPreferences.getString(key, null)?.withoutIndent()?.toPreservedByteArray
+            ?: defaultValue
     }
 
     override fun SharedPreferences.Editor.put(value: ByteArray?) {
         putString(key, value?.toPreservedString)
     }
+}
+
+private const val AES_BLOCK_SIZE = 16
+
+/**
+ * The XML writer of SharedPreferences indents the end tag after a string that ends with a line
+ * break, so that string is read back with spaces at its end. The IV and the encrypted passphrase
+ * are a multiple of 16 bytes long: without these spaces they are again.
+ */
+private fun String.withoutIndent(): String {
+    if (length % AES_BLOCK_SIZE == 0) return this
+    val trimmed = trimEnd(' ')
+    return if (trimmed.endsWith('\n') && trimmed.length % AES_BLOCK_SIZE == 0) trimmed else this
 }
 
 class EncryptedPassphrasePreference(
@@ -287,7 +289,8 @@ class EncryptedPassphrasePreference(
 ) : BasePreference<ByteArray>(sharedPreferences, defaultValue, titleResId) {
 
     override fun getValue(sharedPreferences: SharedPreferences): ByteArray {
-        return sharedPreferences.getString(key, null)?.toPreservedByteArray ?: defaultValue
+        return sharedPreferences.getString(key, null)?.withoutIndent()?.toPreservedByteArray
+            ?: defaultValue
     }
 
     override fun SharedPreferences.Editor.put(value: ByteArray) {

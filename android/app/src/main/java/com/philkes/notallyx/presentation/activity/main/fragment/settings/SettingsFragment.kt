@@ -79,8 +79,11 @@ import com.philkes.notallyx.utils.wrapWithChooser
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.koin.androidx.viewmodel.ext.android.viewModel
 
 class SettingsFragment : Fragment() {
@@ -98,6 +101,7 @@ class SettingsFragment : Fragment() {
     private lateinit var importSettingsActivityResultLauncher: ActivityResultLauncher<Intent>
 
     private lateinit var selectedImportSource: ImportSource
+    private var lastBackupJob: Job? = null
 
     override fun onCreateView(
         inflater: LayoutInflater,
@@ -120,6 +124,11 @@ class SettingsFragment : Fragment() {
 
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        // The file picker can return to a new fragment, e.g. after a rotation.
+        savedInstanceState
+            ?.getString(EXTRA_IMPORT_SOURCE)
+            ?.let { name -> ImportSource.entries.find { it.name == name } }
+            ?.let { selectedImportSource = it }
         setupActivityResultLaunchers()
         val showImportBackupsFolder =
             getExtraBooleanFromBundleOrIntent(
@@ -142,6 +151,9 @@ class SettingsFragment : Fragment() {
         if (model.showRefreshBackupsFolderAfterThemeChange) {
             outState.putBoolean(EXTRA_SHOW_IMPORT_BACKUPS_FOLDER, true)
         }
+        if (::selectedImportSource.isInitialized) {
+            outState.putString(EXTRA_IMPORT_SOURCE, selectedImportSource.name)
+        }
     }
 
     private fun setupActivityResultLaunchers() {
@@ -159,7 +171,7 @@ class SettingsFragment : Fragment() {
             }
         importOtherActivityResultLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-                if (result.resultCode == RESULT_OK) {
+                if (result.resultCode == RESULT_OK && ::selectedImportSource.isInitialized) {
                     result.data?.data?.let { uri ->
                         model.importFromOtherApp(uri, selectedImportSource)
                     }
@@ -259,7 +271,7 @@ class SettingsFragment : Fragment() {
 
             MIME_TYPE_ZIP -> {
                 val layout = DialogImportBinding.inflate(layoutInflater, null, false)
-                val password = model.preferences.backupPassword.value
+                val password = model.preferences.backupPasswordOrNull() ?: PASSWORD_EMPTY
                 layout.InputText.apply {
                     if (password != PASSWORD_EMPTY) {
                         setText(password)
@@ -308,21 +320,25 @@ class SettingsFragment : Fragment() {
                             requireContext(),
                             layoutInflater,
                         ) { newThemeValue, newUseDynamicColorsValue ->
-                            model.savePreference(theme, newThemeValue)
-                            model.savePreference(useDynamicColors, newUseDynamicColorsValue)
-                            val packageManager = requireContext().packageManager
-                            val intent =
-                                packageManager.getLaunchIntentForPackage(
-                                    requireContext().packageName
-                                )
-                            val componentName = intent!!.component
-                            val mainIntent =
-                                Intent.makeRestartActivityTask(componentName).apply {
-                                    putExtra(MainActivity.EXTRA_FRAGMENT_TO_OPEN, R.id.Settings)
+                            val context = requireContext().applicationContext
+                            lifecycleScope.launch {
+                                // The process ends below: the new values must be written first.
+                                withContext(Dispatchers.IO) {
+                                    theme.save(newThemeValue)
+                                    useDynamicColors.save(newUseDynamicColorsValue)
                                 }
-                            mainIntent.setPackage(requireContext().packageName)
-                            requireContext().startActivity(mainIntent)
-                            Runtime.getRuntime().exit(0)
+                                val packageManager = context.packageManager
+                                val intent =
+                                    packageManager.getLaunchIntentForPackage(context.packageName)
+                                val componentName = intent!!.component
+                                val mainIntent =
+                                    Intent.makeRestartActivityTask(componentName).apply {
+                                        putExtra(MainActivity.EXTRA_FRAGMENT_TO_OPEN, R.id.Settings)
+                                    }
+                                mainIntent.setPackage(context.packageName)
+                                context.startActivity(mainIntent)
+                                Runtime.getRuntime().exit(0)
+                            }
                         }
                     }
             }
@@ -771,7 +787,9 @@ class SettingsFragment : Fragment() {
                 model.savePreference(preference, preference.value.copy(periodInDays = 0))
             }
         }
-        viewLifecycleOwner.repeatOnLifecycleScope {
+        // This runs again on each change of the settings above: one collector is enough.
+        lastBackupJob?.cancel()
+        lastBackupJob = viewLifecycleOwner.repeatOnLifecycleScope {
             combine(
                     lastExecutionPreference.flow,
                     model.preferences.dateFormatOverview.flow,
@@ -836,6 +854,8 @@ class SettingsFragment : Fragment() {
                     }
             }
             launch {
+                // Without the encrypted preferences the row stays as it is: the screen still opens.
+                if (backupPasswordOrNull() == null) return@launch
                 backupPassword.flow.collect { value ->
                     binding.BackupPassword.setupBackupPassword(
                         backupPassword,
@@ -1194,5 +1214,6 @@ class SettingsFragment : Fragment() {
         private const val TAG = "SettingsFragment"
         const val EXTRA_SHOW_IMPORT_BACKUPS_FOLDER =
             "notallyx.intent.extra.SHOW_IMPORT_BACKUPS_FOLDER"
+        private const val EXTRA_IMPORT_SOURCE = "notallyx.intent.extra.IMPORT_SOURCE"
     }
 }

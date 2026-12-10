@@ -107,6 +107,38 @@ class ReminderRepetitionTest {
     }
 
     @Test
+    fun `lastNotification for Advanced Monthly uses the nth weekday`() {
+        // 2nd Tuesday every 2 months: Jan 10th, March 14th, May 9th 2023.
+        val start = createDate(2023, Calendar.JANUARY, 10, 10, 0)
+        val repetition =
+            Repetition(2, RepetitionTimeUnit.MONTHS, occurrence = 2, dayOfWeek = Calendar.TUESDAY)
+        val reminder = Reminder(1, start, repetition)
+        assertEquals(
+            createDate(2023, Calendar.MARCH, 14, 10, 0),
+            reminder.lastNotification(createDate(2023, Calendar.APRIL, 1, 9, 0)),
+        )
+        assertEquals(start, reminder.lastNotification(createDate(2023, Calendar.MARCH, 14, 9, 0)))
+        assertEquals(null, reminder.lastNotification(start))
+
+        // Last Friday: Jan 27th, Feb 24th 2023.
+        val lastFriday =
+            Reminder(
+                1,
+                createDate(2023, Calendar.JANUARY, 27, 10, 0),
+                Repetition(
+                    1,
+                    RepetitionTimeUnit.MONTHS,
+                    occurrence = -1,
+                    dayOfWeek = Calendar.FRIDAY,
+                ),
+            )
+        assertEquals(
+            createDate(2023, Calendar.FEBRUARY, 24, 10, 0),
+            lastFriday.lastNotification(createDate(2023, Calendar.MARCH, 1, 9, 0)),
+        )
+    }
+
+    @Test
     fun `nextNotification for Advanced Monthly - 5th Monday fallback to 4th`() {
         // May 2023 has 5 Mondays (1, 8, 15, 22, 29).
         // June 2023 has 4 Mondays (5, 12, 19, 26).

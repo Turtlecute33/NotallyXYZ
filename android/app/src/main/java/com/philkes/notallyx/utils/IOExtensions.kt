@@ -37,6 +37,7 @@ import kotlin.collections.map
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import net.lingala.zip4j.ZipFile
+import net.lingala.zip4j.model.FileHeader
 
 private const val TAG = "IO"
 
@@ -215,8 +216,11 @@ fun ContextWrapper.migrateAllAttachments(toPrivate: Boolean): Pair<Int, Int> {
     return Pair(moved, failed)
 }
 
+/**
+ * In private storage: the external cache can be missing, and other apps can read it on old Android.
+ */
 fun Context.getTempAudioFile(): File {
-    return File(externalCacheDir, "Temp.m4a")
+    return File(cacheDir, "Temp.m4a")
 }
 
 fun Context.openExternalMediaFolder(folderFile: File) {
@@ -541,17 +545,17 @@ fun ZipFile.verify(databaseFile: File) {
     if (!isValidZipFile) {
         throw ZipVerificationException("ZipFile '${file}' is not a valid ZIP!")
     }
-    if (isEncrypted) {
-        verifyEncryptedArchive()
-    } else {
-        verifyCrc(databaseFile)
-    }
-}
-
-private fun ZipFile.verifyCrc(databaseFile: File) {
     val dbEntry =
         fileHeaders.find { it.fileName == DATABASE_NAME }
             ?: throw ZipVerificationException("Database file missing in ZipFile '${file}'")
+    if (isEncrypted) {
+        verifyEncryptedArchive()
+    } else {
+        verifyCrc(databaseFile, dbEntry)
+    }
+}
+
+private fun ZipFile.verifyCrc(databaseFile: File, dbEntry: FileHeader) {
     // Compare CRC
     val originalCrc = calculateCrc(File(databaseFile.path).inputStream()).value
     if (dbEntry.crc != originalCrc) {
@@ -560,9 +564,11 @@ private fun ZipFile.verifyCrc(databaseFile: File) {
         )
     }
 
+    // The CRC in the header comes from the source file: read every entry, also the database, to
+    // check the bytes in the ZIP.
     for (fileHeader in fileHeaders) {
         // Directories have no CRC
-        if (fileHeader.isDirectory || fileHeader == dbEntry) continue
+        if (fileHeader.isDirectory) continue
         // Get expected CRC from ZIP metadata
         val expected = fileHeader.crc
         // Compute actual CRC

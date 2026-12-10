@@ -45,23 +45,7 @@ fun showBiometricOrPinPrompt(
         } else {
             getInitializedCipherForEncryption()
         }
-    val authCallback =
-        object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                super.onAuthenticationSucceeded(result)
-                onSuccess.invoke(result.cryptoObject?.cipher)
-            }
-
-            override fun onAuthenticationFailed() {
-                super.onAuthenticationFailed()
-                onFailure.invoke(null)
-            }
-
-            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                super.onAuthenticationError(errorCode, errString)
-                onFailure.invoke(errorCode)
-            }
-        }
+    val authCallback = authenticationCallback(onSuccess, onFailure)
     val prompt = BiometricPrompt(context, ContextCompat.getMainExecutor(context), authCallback)
     if (cipher != null) {
         prompt.authenticate(promptInfo, BiometricPrompt.CryptoObject(cipher))
@@ -69,3 +53,24 @@ fun showBiometricOrPinPrompt(
         prompt.authenticate(promptInfo)
     }
 }
+
+/**
+ * A finger that is not recognized only calls
+ * [BiometricPrompt.AuthenticationCallback.onAuthenticationFailed]: the prompt stays open for the
+ * next try. Only an error, for example cancel or too many tries, ends the authentication.
+ */
+internal fun authenticationCallback(
+    onSuccess: (cipher: Cipher?) -> Unit,
+    onFailure: (errorCode: Int?) -> Unit,
+) =
+    object : BiometricPrompt.AuthenticationCallback() {
+        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+            super.onAuthenticationSucceeded(result)
+            onSuccess.invoke(result.cryptoObject?.cipher)
+        }
+
+        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+            super.onAuthenticationError(errorCode, errString)
+            onFailure.invoke(errorCode)
+        }
+    }

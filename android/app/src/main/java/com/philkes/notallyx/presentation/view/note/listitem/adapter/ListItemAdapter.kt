@@ -81,6 +81,8 @@ class ListItemAdapter(
     internal fun notifyListItemChanged(id: Int) {
         val list = currentList
         val index = list.indexOfFirst { it.id == id }
+        // Not in the shown list while a new list is still being compared.
+        if (index == -1) return
         val item = list[index]
         if (item.isChild) {
             notifyItemChanged(index)

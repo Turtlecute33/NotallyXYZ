@@ -189,9 +189,13 @@ class ListItemVH(
                     }
                 }
             }
-            setOnNextAction { listManager.add(bindingAdapterPosition + 1) }
+            setOnNextAction { addItemBelow() }
+            // Replaces the key listener of setOnNextAction, so it handles Enter too.
             setOnKeyListener { _, keyCode, event ->
-                if (
+                if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
+                    addItemBelow()
+                    true
+                } else if (
                     event.action == KeyEvent.ACTION_DOWN &&
                         keyCode == KeyEvent.KEYCODE_DEL &&
                         item.body.isEmpty()
@@ -209,6 +213,12 @@ class ListItemVH(
                 }
             }
         }
+    }
+
+    private fun addItemBelow() {
+        val position = bindingAdapterPosition
+        // Unknown while the list changes: without it the new item would go to the top.
+        if (position != NO_POSITION) listManager.add(position + 1)
     }
 
     private var checkBoxListener: OnCheckedChangeListener? = null

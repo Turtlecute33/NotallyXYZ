@@ -34,7 +34,13 @@ fun parseBodyAndSpansFromHtml(
         brTagsAsNewLine = brTagsAsNewLine,
         paragraphsAsNewLine = paragraphsAsNewLine,
     )
-    return Pair(bodyText.trimEnd().toString(), spans)
+    val body = bodyText.trimEnd().toString()
+    // A span in the white space at the end is removed, a span that ends in it ends with the text.
+    val spansInBody =
+        spans
+            .filter { it.start < body.length }
+            .map { if (it.end > body.length) it.copy(end = body.length) else it }
+    return Pair(body, spansInBody.toMutableList())
 }
 
 /**
@@ -193,8 +199,9 @@ private fun checkForUrlSpan(
     elementOffset: Int,
 ) {
     val matcher = PatternsCompat.WEB_URL.matcher(text)
-    if (matcher.find() && matcher.group().startsWith("http")) {
+    while (matcher.find()) {
         val url = matcher.group()
+        if (!url.startsWith("http")) continue
         spans.add(
             SpanRepresentation(
                 start = elementOffset + matcher.start(),

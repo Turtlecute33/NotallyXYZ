@@ -80,10 +80,11 @@ class ListManager(
     }
 
     internal fun setState(state: ListState) {
-        adapter.submitList(state.items) {
+        // Copies: the list is changed in place later, and the state stays in the ChangeHistory.
+        adapter.submitList(state.items.cloneList()) {
             state.focusedItemPos?.let { itemPos -> focusItem(itemPos, state.cursorPos) }
         }
-        this.itemsChecked?.setItems(state.checkedItems!!)
+        this.itemsChecked?.setItems(state.checkedItems!!.cloneList())
     }
 
     private fun focusItem(itemPos: Int, cursorPos: Int?) {

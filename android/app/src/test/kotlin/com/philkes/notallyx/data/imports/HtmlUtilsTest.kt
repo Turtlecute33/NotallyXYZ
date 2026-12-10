@@ -221,6 +221,19 @@ class HtmlUtilsTest {
         assertThat(body.lines()).hasSize(6)
         assertThat(spans).hasSize(3).allMatch { it.bold && it.start < 15 }
     }
+
+    @Test
+    fun `parseBodyAndSpansFromHtml spans end with the text and every link is found`() {
+        val contentHtml =
+            "<body>See https://a.example and https://b.example <b>bold \n\n</b></body>"
+
+        val (body, spans) = parseBodyAndSpansFromHtml(contentHtml)
+
+        assertThat(spans).allMatch { it.end <= body.length }
+        assertThat(spans.filter { it.link }.map { body.substringOfSpan(it) })
+            .containsExactly("https://a.example", "https://b.example")
+        assertThat(body.substringOfSpan(spans.single { it.bold })).isEqualTo("bold")
+    }
 }
 
 fun String.substringOfSpan(span: SpanRepresentation): String {

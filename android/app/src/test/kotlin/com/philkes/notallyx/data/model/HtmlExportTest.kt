@@ -36,4 +36,22 @@ class HtmlExportTest {
         assertThat(link.attr("href")).isEqualTo(url)
         assertThat(link.hasAttr("style")).isFalse()
     }
+
+    @Test
+    fun `toHtml leaves out an image file that is missing`() {
+        val folder = Files.createTempDirectory("images").toFile()
+        folder.resolve("there.png").writeBytes(byteArrayOf(1, 2, 3))
+        val note =
+            createBaseNote(
+                images =
+                    listOf(
+                        FileAttachment("missing.png", "missing.png", "image/png"),
+                        FileAttachment("there.png", "there.png", "image/png"),
+                    )
+            )
+
+        val document = Jsoup.parse(note.toHtml(showDateCreated = false, folder))
+
+        assertThat(document.select("img").map { it.attr("alt") }).containsExactly("there.png")
+    }
 }

@@ -95,6 +95,8 @@ open class HighlightableEditText(context: Context, attrs: AttributeSet) :
      */
     fun select(startIdx: Int, endIdx: Int): Int? {
         val editable = text ?: return null
+        // A search result of a text that changed meanwhile can be outside of the text.
+        if (startIdx < 0 || startIdx > endIdx || endIdx > editable.length) return null
         // 1. Revert the previous selection to a normal highlight
         selectedHighlightedSpan?.let { oldSpan ->
             val oldStart = editable.getSpanStart(oldSpan)

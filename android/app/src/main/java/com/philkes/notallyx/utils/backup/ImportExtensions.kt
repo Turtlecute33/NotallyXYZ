@@ -41,6 +41,7 @@ import com.philkes.notallyx.utils.SUBFOLDER_IMAGES
 import com.philkes.notallyx.utils.cancelPinAndReminders
 import com.philkes.notallyx.utils.clearDirectory
 import com.philkes.notallyx.utils.copyToFile
+import com.philkes.notallyx.utils.deleteAttachments
 import com.philkes.notallyx.utils.determineMimeTypeAndExtension
 import com.philkes.notallyx.utils.getCurrentAudioDirectory
 import com.philkes.notallyx.utils.getCurrentFilesDirectory
@@ -268,9 +269,13 @@ suspend fun ContextWrapper.importZip(
                         }
                     }
                 }
-                import(baseNotes, originalIds, labels, corruptedNotes, checkDuplicates)
+                import(baseNotes, originalIds, labels, corruptedNotes, checkDuplicates).also {
+                    // The files of a skipped duplicate were extracted too: remove the unused ones.
+                    deleteAttachments(
+                        baseNotes.flatMap { note -> note.images + note.files + note.audios }
+                    )
+                }
             }
-        databaseFolder.clearDirectory()
         showToast(toMessage(result))
     } catch (e: ZipException) {
         if (e.type == ZipException.Type.WRONG_PASSWORD) {
@@ -280,6 +285,8 @@ suspend fun ContextWrapper.importZip(
             throw e
         }
     } finally {
+        // Also after an error: the folder can hold a decrypted copy of the database.
+        databaseFolder.clearDirectory()
         progress?.value = ImportProgress(inProgress = false)
     }
 }
@@ -499,20 +506,35 @@ private fun <T> Cursor.toList(convert: (cursor: Cursor) -> T): Pair<ArrayList<T>
         ConverterErrorReporter.enabled.set(true)
     }
 
+/**
+ * JSON has no float or long type: 16f is written as 16 and a small long as an int. [floatKeys] and
+ * [longKeys] are put with their own type, else the next read of the preference throws.
+ */
 fun Context.importPreferences(
     jsonFile: Uri,
     to: SharedPreferences.Editor,
-    ignore: Set<String>,
+    ignore: (key: String) -> Boolean,
+    floatKeys: Set<String> = emptySet(),
+    longKeys: Set<String> = emptySet(),
 ): Boolean {
     try {
         val inputStream: InputStream? = contentResolver.openInputStream(jsonFile)
         val jsonString = inputStream?.bufferedReader()?.use { it.readText() } ?: return false
         val jsonObject = JSONObject(jsonString)
         for (key in jsonObject.keys()) {
-            if (key in ignore) {
+            if (ignore(key)) {
                 continue
             }
-            when (val value = jsonObject.get(key)) {
+            val value = jsonObject.get(key)
+            if (value is Number && key in floatKeys) {
+                to.putFloat(key, value.toFloat())
+                continue
+            }
+            if (value is Number && key in longKeys) {
+                to.putLong(key, value.toLong())
+                continue
+            }
+            when (value) {
                 is Int -> to.putInt(key, value)
                 is Boolean -> to.putBoolean(key, value)
                 is Double -> to.putFloat(key, value.toFloat())
@@ -550,6 +572,8 @@ suspend fun Context.importFile(
                 { "importFile: could not read file from: '$uri'" },
             )
         val displayName = document.name ?: getString(R.string.unknown_name)
+        // Each import has its own file: two imports at the same time must not write to one file.
+        var temp: File? = null
         try {
 
             /*
@@ -557,7 +581,7 @@ suspend fun Context.importFile(
             is not null. externalRoot.exists() can be false if the folder `Images` has been deleted after
             the previous line, but externalRoot itself can't be null
             */
-            val temp = File(directory, "Temp")
+            temp = File.createTempFile("import", ".tmp", directory)
 
             val inputStream =
                 requireNotNull(
@@ -635,6 +659,9 @@ suspend fun Context.importFile(
                 null,
                 FileError(displayName, getString(R.string.unknown_error), fileType),
             )
+        } finally {
+            // A file that was not renamed to an attachment is not used.
+            temp?.takeIf { it.exists() }?.delete()
         }
     }
 }
@@ -673,16 +700,20 @@ suspend fun ContextWrapper.importAudio(original: File, deleteOriginalFile: Boole
         */
         val name = "${UUID.randomUUID()}.m4a"
         val final = File(audioRoot, name)
-        val input = FileInputStream(original)
-        input.copyToFile(final)
+        FileInputStream(original).use { input -> input.copyToFile(final) }
 
         if (deleteOriginalFile) {
             original.delete()
         }
 
         val retriever = MediaMetadataRetriever()
-        retriever.setDataSource(final.path)
-        val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+        val duration =
+            try {
+                retriever.setDataSource(final.path)
+                retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+            } finally {
+                retriever.release()
+            }
         Audio(name, duration?.toLong(), System.currentTimeMillis())
     }
 }

@@ -16,6 +16,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.widget.doAfterTextChanged
+import androidx.fragment.app.DialogFragment
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.philkes.notallyx.R
@@ -69,6 +70,14 @@ class RemindersActivity : LockedActivity<ActivityRemindersBinding>(), ReminderLi
                     showDatePickerDialog(selectedReminder)
                 }
             }
+        if (savedInstanceState != null) {
+            // Android shows an open picker again after a rotation, but without its listeners, so
+            // a choice in it does nothing: close it. A note without reminders gets a new one below.
+            listOf(DATE_PICKER_TAG, TIME_PICKER_TAG).forEach { tag ->
+                (supportFragmentManager.findFragmentByTag(tag) as? DialogFragment)
+                    ?.dismissAllowingStateLoss()
+            }
+        }
         val noteId = intent.getLongExtra(NOTE_ID, 0L)
         lifecycleScope.launch {
             model.setState(noteId)

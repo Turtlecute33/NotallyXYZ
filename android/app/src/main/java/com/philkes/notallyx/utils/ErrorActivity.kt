@@ -35,6 +35,7 @@ import com.philkes.notallyx.utils.backup.copyDatabase
 import com.philkes.notallyx.utils.backup.exportAsZip
 import com.philkes.notallyx.utils.backup.exportRawDatabase
 import com.philkes.notallyx.utils.backup.importRawDatabase
+import com.philkes.notallyx.utils.security.AuthenticatorProvider
 import java.io.File
 import java.util.Date
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -113,32 +114,54 @@ class ErrorActivity : AppCompatActivity() {
         textView.movementMethod = LinkMovementMethod.getInstance()
     }
 
+    /**
+     * This screen is not locked: with the app lock on, the notes leave the app only after the user
+     * unlocks. The prompt uses no key, the key store can be the cause of the crash.
+     */
+    private fun authenticateIfLocked(onSuccess: () -> Unit) {
+        if (!NotallyXPreferences.getInstance(application).isLockEnabled) {
+            onSuccess()
+            return
+        }
+        AuthenticatorProvider.instance.authenticate(
+            this,
+            cipherIv = null,
+            isForDecrypt = true,
+            onSuccess = { onSuccess() },
+            onError = {},
+        )
+    }
+
+    private fun showExportBackupDialog() {
+        MaterialAlertDialogBuilder(this)
+            .setMessage(
+                getString(
+                    R.string.crash_export_backup_message,
+                    getString(R.string.continue_),
+                    getString(R.string.report_bug),
+                )
+            )
+            .setPositiveButton(R.string.continue_) { _, _ ->
+                val intent =
+                    Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .apply {
+                            type = MIME_TYPE_ZIP
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            putExtra(
+                                Intent.EXTRA_TITLE,
+                                "NotallyX_Crash_Backup-${FILE_TIMESTAMP_FORMAT.format(Date())}",
+                            )
+                        }
+                        .wrapWithChooser(this@ErrorActivity)
+                exportBackupActivityResultLauncher.launch(intent)
+            }
+            .setCancelButton()
+            .show()
+    }
+
     private fun setupExportBackup(binding: ActivityErrorBinding, stacktrace: String?) {
         binding.ExportBackupButton.setOnClickListener {
-            MaterialAlertDialogBuilder(this)
-                .setMessage(
-                    getString(
-                        R.string.crash_export_backup_message,
-                        getString(R.string.continue_),
-                        getString(R.string.report_bug),
-                    )
-                )
-                .setPositiveButton(R.string.continue_) { _, _ ->
-                    val intent =
-                        Intent(Intent.ACTION_CREATE_DOCUMENT)
-                            .apply {
-                                type = MIME_TYPE_ZIP
-                                addCategory(Intent.CATEGORY_OPENABLE)
-                                putExtra(
-                                    Intent.EXTRA_TITLE,
-                                    "NotallyX_Crash_Backup-${FILE_TIMESTAMP_FORMAT.format(Date())}",
-                                )
-                            }
-                            .wrapWithChooser(this@ErrorActivity)
-                    exportBackupActivityResultLauncher.launch(intent)
-                }
-                .setCancelButton()
-                .show()
+            authenticateIfLocked { showExportBackupDialog() }
         }
         exportBackupActivityResultLauncher =
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -263,9 +286,12 @@ class ErrorActivity : AppCompatActivity() {
                                         lifecycleScope.launch(exceptionHandler) {
                                             val importResult =
                                                 withContext(Dispatchers.IO) {
+                                                    // An encrypted database stays encrypted in
+                                                    // this copy: the logs folder can be public.
                                                     val (_, databaseCopy) =
                                                         copyDatabase(
-                                                            suffix = "_BACKUP_BEFORE_REIMPORT"
+                                                            decrypt = false,
+                                                            suffix = "_BACKUP_BEFORE_REIMPORT",
                                                         )
                                                     databaseCopy.copyToLarge(
                                                         File(
@@ -275,8 +301,13 @@ class ErrorActivity : AppCompatActivity() {
                                                         overwrite = true,
                                                         deleteSourceFile = true,
                                                     )
-                                                    deleteDatabase(NotallyDatabase.DATABASE_NAME)
                                                     NotallyDatabase.clearInstance()
+                                                    // Also the database in the public folder, if
+                                                    // the data is there.
+                                                    NotallyDatabase.getCurrentDatabaseFiles(
+                                                            application
+                                                        )
+                                                        .forEach { it.delete() }
                                                     application.importRawDatabase(
                                                         uri,
                                                         false,

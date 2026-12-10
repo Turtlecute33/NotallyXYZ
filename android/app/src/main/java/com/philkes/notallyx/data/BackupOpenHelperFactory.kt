@@ -49,19 +49,19 @@ open class BackupOpenHelperFactory(
         override fun onOpen(db: SupportSQLiteDatabase) = delegate.onOpen(db)
 
         override fun onCorruption(db: SupportSQLiteDatabase) {
+            var cause: Exception? = null
             try {
                 app.log(TAG, stackTrace = "Database was corrupted")
+                // Without a copy of its files, the corrupt database is not deleted.
                 app.backupDatabaseFiles()?.let { delegate.onCorruption(db) }
             } catch (e: Exception) {
-                throw RuntimeException(
-                    "Database was corrupted, please report this via an issue on Github",
-                    e,
-                )
-            } finally {
-                throw IllegalStateException(
-                    "Database was corrupted, please report this via an issue on Github"
-                )
+                cause = e
             }
+            // The cause, for example why no copy was made, stays in the report.
+            throw IllegalStateException(
+                "Database was corrupted, please report this via an issue on Github",
+                cause,
+            )
         }
     }
 }

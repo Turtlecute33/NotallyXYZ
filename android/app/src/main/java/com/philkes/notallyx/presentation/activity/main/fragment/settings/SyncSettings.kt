@@ -79,6 +79,7 @@ private fun Fragment.syncErrorText(code: String): String =
         "bad_response" -> getString(R.string.sync_error_bad_response)
         "cursor_ahead" -> getString(R.string.sync_error_cursor_ahead)
         SyncManager.INCOMPLETE -> getString(R.string.sync_error_incomplete)
+        SyncManager.TOO_LARGE -> getString(R.string.sync_error_note_too_large)
         else ->
             if (code.startsWith("http_")) {
                 getString(R.string.sync_error_server, code.removePrefix("http_"))
@@ -172,7 +173,7 @@ private fun Fragment.showSyncActions(sync: SyncManager, preferences: NotallyXPre
         .setTitle(preferences.syncServerUrl.value)
         .setItems(options) { _, which ->
             when (which) {
-                0 -> sync.requestSync()
+                0 -> sync.syncNow()
                 1 -> showSyncKey(preferences.syncKey.value)
                 2 ->
                     confirm(R.string.sync_disconnect_message, R.string.sync_disconnect) {

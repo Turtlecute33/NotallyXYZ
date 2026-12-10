@@ -17,12 +17,14 @@ import com.philkes.notallyx.data.model.LabelsInBaseNote
 import com.philkes.notallyx.data.model.ListItem
 import com.philkes.notallyx.data.model.Reminder
 import com.philkes.notallyx.data.model.Type
+import com.philkes.notallyx.data.model.check
 import com.philkes.notallyx.presentation.getQuantityString
 import com.philkes.notallyx.presentation.showToast
 import com.philkes.notallyx.utils.charLimit
 import com.philkes.notallyx.utils.log
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 
 data class NoteIdReminder(val id: Long, val reminders: List<Reminder>)
 
@@ -35,6 +37,9 @@ data class NoteReminder(
 
 /** Maximum allowed size of a note body in MB (~340,000 characters) */
 const val MAX_BODY_SIZE_MB = 1.5
+
+/** Ids per "IN (:ids)" query: SQLite before 3.32 (Android 11 and older) allows 999 values. */
+const val MAX_QUERY_IDS = 500
 
 @Dao
 interface BaseNoteDao {
@@ -214,6 +219,11 @@ interface BaseNoteDao {
     @Query("UPDATE BaseNote SET items = :items WHERE id = :id")
     suspend fun updateItems(id: Long, items: List<ListItem>)
 
+    @Query(
+        "UPDATE BaseNote SET items = :items, modifiedTimestamp = :modifiedTimestamp WHERE id = :id"
+    )
+    suspend fun updateItems(id: Long, items: List<ListItem>, modifiedTimestamp: Long)
+
     @Query("UPDATE BaseNote SET images = :images WHERE id = :id")
     suspend fun updateImages(id: Long, images: List<FileAttachment>)
 
@@ -249,18 +259,18 @@ interface BaseNoteDao {
      * In this case, an exception will be thrown. It is the caller's responsibility to handle it.
      */
     suspend fun updateChecked(id: Long, position: Int, checked: Boolean) {
-        val items =
-            requireNotNull(get(id), { "updateChecked: Note with id '$id' does not exist" }).items
-        items[position].checked = checked
-        updateItems(id, items)
+        updateChecked(id, listOf(position), checked)
     }
 
-    /** see [updateChecked] */
+    /**
+     * see [updateChecked]. As in the editor, an item gets the time it was checked and the note the
+     * time it was changed.
+     */
     suspend fun updateChecked(id: Long, positions: List<Int>, checked: Boolean) {
         val items =
             requireNotNull(get(id), { "updateChecked: Note with id '$id' does not exist" }).items
-        positions.forEach { position -> items[position].checked = checked }
-        updateItems(id, items)
+        positions.forEach { position -> items[position].check(checked, checkChildren = false) }
+        updateItems(id, items, System.currentTimeMillis())
     }
 
     /**
@@ -272,10 +282,11 @@ interface BaseNoteDao {
      * directly on the FLow to filter the results accordingly.
      */
     fun getByLabel(label: String): Flow<List<BaseNote>> {
-        val result = getByLabel(label, setOf(Folder.NOTES, Folder.ARCHIVED))
+        val result = getByLabel(label.asJsonString(), setOf(Folder.NOTES, Folder.ARCHIVED))
         return result.map { list -> list.filter { baseNote -> baseNote.labels.contains(label) } }
     }
 
+    /** [label] is in its JSON form, see [asJsonString]. */
     @Query(
         "SELECT * FROM BaseNote WHERE folder IN (:folders) AND labels LIKE '%' || :label || '%' ORDER BY folder DESC, pinned DESC, timestamp DESC"
     )
@@ -287,10 +298,11 @@ interface BaseNoteDao {
     fun getWithoutLabel(folder: Folder): Flow<List<BaseNote>>
 
     suspend fun getListByLabel(label: String): List<BaseNote> {
-        val result = getListByLabelImpl(label)
+        val result = getListByLabelImpl(label.asJsonString())
         return result.filter { baseNote -> baseNote.labels.contains(label) }
     }
 
+    /** [label] is in its JSON form, see [asJsonString]. */
     @Query("SELECT * FROM BaseNote WHERE labels LIKE '%' || :label || '%'")
     suspend fun getListByLabelImpl(label: String): List<BaseNote>
 
@@ -299,33 +311,45 @@ interface BaseNoteDao {
         folder: Folder,
         label: String?,
     ): Flow<List<BaseNote>> {
+        val jsonKeyword = keyword.asJsonText()
         val result =
             when (label) {
-                null -> getByKeywordUnlabeledImpl(keyword, folder)
-                "" -> getByKeywordImpl(keyword, folder)
-                else -> getByKeywordImpl(keyword, folder, label)
+                null -> getByKeywordUnlabeledImpl(keyword, jsonKeyword, folder)
+                "" -> getByKeywordImpl(keyword, jsonKeyword, folder)
+                else -> getByKeywordImpl(keyword, jsonKeyword, folder, label.asJsonString())
             }
-        return result.map { list -> list.filter { baseNote -> matchesKeyword(baseNote, keyword) } }
+        return result.map { list ->
+            list.filter { baseNote ->
+                (label.isNullOrEmpty() || baseNote.labels.contains(label)) &&
+                    matchesKeyword(baseNote, keyword)
+            }
+        }
     }
 
+    /** [jsonKeyword] and [label] are in their JSON form, see [asJsonText] and [asJsonString]. */
     @Query(
-        "SELECT * FROM BaseNote WHERE folder = :folder AND labels LIKE '%' || :label || '%' AND (title LIKE '%' || :keyword || '%' OR body LIKE '%' || :keyword || '%' OR items LIKE '%' || :keyword || '%') ORDER BY pinned DESC, timestamp DESC"
+        "SELECT * FROM BaseNote WHERE folder = :folder AND labels LIKE '%' || :label || '%' AND (title LIKE '%' || :keyword || '%' OR body LIKE '%' || :keyword || '%' OR items LIKE '%' || :jsonKeyword || '%') ORDER BY pinned DESC, timestamp DESC"
     )
     fun getByKeywordImpl(
         keyword: String,
+        jsonKeyword: String,
         folder: Folder,
         label: String,
     ): Flow<List<BaseNote>>
 
     @Query(
-        "SELECT * FROM BaseNote WHERE folder = :folder AND (title LIKE '%' || :keyword || '%' OR body LIKE '%' || :keyword || '%' OR items LIKE '%' || :keyword || '%' OR labels LIKE '%' || :keyword || '%') ORDER BY pinned DESC, timestamp DESC"
+        "SELECT * FROM BaseNote WHERE folder = :folder AND (title LIKE '%' || :keyword || '%' OR body LIKE '%' || :keyword || '%' OR items LIKE '%' || :jsonKeyword || '%' OR labels LIKE '%' || :jsonKeyword || '%') ORDER BY pinned DESC, timestamp DESC"
     )
-    fun getByKeywordImpl(keyword: String, folder: Folder): Flow<List<BaseNote>>
+    fun getByKeywordImpl(keyword: String, jsonKeyword: String, folder: Folder): Flow<List<BaseNote>>
 
     @Query(
-        "SELECT * FROM BaseNote WHERE folder = :folder AND labels == '[]' AND (title LIKE '%' || :keyword || '%' OR body LIKE '%' || :keyword || '%' OR items LIKE '%' || :keyword || '%') ORDER BY pinned DESC, timestamp DESC"
+        "SELECT * FROM BaseNote WHERE folder = :folder AND labels == '[]' AND (title LIKE '%' || :keyword || '%' OR body LIKE '%' || :keyword || '%' OR items LIKE '%' || :jsonKeyword || '%') ORDER BY pinned DESC, timestamp DESC"
     )
-    fun getByKeywordUnlabeledImpl(keyword: String, folder: Folder): Flow<List<BaseNote>>
+    fun getByKeywordUnlabeledImpl(
+        keyword: String,
+        jsonKeyword: String,
+        folder: Folder,
+    ): Flow<List<BaseNote>>
 
     private fun matchesKeyword(baseNote: BaseNote, keyword: String): Boolean {
         if (baseNote.title.contains(keyword, true)) {
@@ -353,3 +377,13 @@ interface BaseNoteDao {
         val MAX_BODY_CHAR_LENGTH = MAX_BODY_SIZE_MB.charLimit()
     }
 }
+
+/**
+ * Labels and list items are kept as JSON, which escapes for example '/' as '\/'. A LIKE on these
+ * columns must use the JSON form of the text. With its quotes, a label also does not match a longer
+ * label that contains it.
+ */
+private fun String.asJsonString() = JSONObject.quote(this)
+
+/** The JSON form of the text without the quotes, see [asJsonString]. */
+private fun String.asJsonText() = asJsonString().let { it.substring(1, it.length - 1) }

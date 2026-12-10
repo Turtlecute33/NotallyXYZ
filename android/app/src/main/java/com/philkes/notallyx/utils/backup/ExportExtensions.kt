@@ -46,6 +46,7 @@ import com.philkes.notallyx.presentation.viewmodel.ExportMimeType
 import com.philkes.notallyx.presentation.viewmodel.preference.Constants.PASSWORD_EMPTY
 import com.philkes.notallyx.presentation.viewmodel.preference.NotallyXPreferences
 import com.philkes.notallyx.presentation.viewmodel.preference.NotallyXPreferences.Companion.EMPTY_PATH
+import com.philkes.notallyx.presentation.viewmodel.preference.ThreadLocalDateFormat
 import com.philkes.notallyx.presentation.viewmodel.progress.BackupProgress
 import com.philkes.notallyx.utils.MIME_TYPE_ZIP
 import com.philkes.notallyx.utils.SUBFOLDER_AUDIOS
@@ -75,7 +76,6 @@ import java.io.File.createTempFile
 import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStreamWriter
-import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -100,8 +100,9 @@ private const val OUTPUT_DATA_BACKUP_URI = "backupUri"
 const val AUTO_BACKUP_WORK_NAME = "com.philkes.notallyx.AutoBackupWork"
 const val OUTPUT_DATA_EXCEPTION = "exception"
 
-val FILE_TIMESTAMP_FORMAT = SimpleDateFormat("yyyy-MM-dd_HH_mm_ss_SSS", Locale.ENGLISH)
-val LOG_DATE_FORMATTER = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH)
+// One SimpleDateFormat per thread: it is not thread-safe, and logs are written from many threads.
+val FILE_TIMESTAMP_FORMAT = ThreadLocalDateFormat("yyyy-MM-dd_HH_mm_ss_SSS", Locale.ENGLISH)
+val LOG_DATE_FORMATTER = ThreadLocalDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ENGLISH)
 
 const val ON_SAVE_BACKUP_FILE = "NotallyX_AutoBackup"
 const val PERIODIC_BACKUP_FILE_PREFIX = "NotallyX_Backup_"
@@ -122,15 +123,16 @@ suspend fun ContextWrapper.createBackup(): Result {
                     path,
                     "Periodic Backup failed, because auto-backup path '$path' is invalid",
                 ) ?: return@withLock Result.success()
+            var zipFile: DocumentFile? = null
             try {
                 if (app.autoBackupsPaused(preferences.backupPassword.value)) {
                     return@withLock Result.success()
                 }
                 val backupFilePrefix = PERIODIC_BACKUP_FILE_PREFIX
-                val name =
-                    "$backupFilePrefix${FILE_TIMESTAMP_FORMAT.format(System.currentTimeMillis())}"
+                val name = "$backupFilePrefix${FILE_TIMESTAMP_FORMAT.format(Date())}"
                 log(TAG, msg = "Creating '$uri/$name.zip'...")
-                val zipUri = folder.createFileSafe(MIME_TYPE_ZIP, name, ".zip").uri
+                zipFile = folder.createFileSafe(MIME_TYPE_ZIP, name, ".zip")
+                val zipUri = zipFile.uri
                 val exportedNotes =
                     app.exportAsZip(zipUri, password = preferences.backupPassword.value)
                 log(TAG, msg = "Exported $exportedNotes notes")
@@ -156,6 +158,8 @@ suspend fun ContextWrapper.createBackup(): Result {
                 )
             } catch (e: Exception) {
                 log(TAG, msg = "Failed creating backup to '$path'", throwable = e)
+                // An empty or broken ZIP would count as the newest backup and push out a good one.
+                runCatching { zipFile?.delete() }
                 tryPostErrorNotification(e)
                 return Result.success(
                     Data.Builder().putString(OUTPUT_DATA_EXCEPTION, e.message).build()
@@ -307,7 +311,8 @@ suspend fun ContextWrapper.checkBackupOnSave(
             }
             MainScope().launch {
                 withContext(Dispatchers.IO) {
-                    autoBackupOnSave(backupPath, preferences.backupPassword.value, note)
+                    val password = preferences.backupPasswordOrNull() ?: return@withContext
+                    autoBackupOnSave(backupPath, password, note)
                 }
             }
             println()
@@ -328,35 +333,32 @@ typealias NotesAndAttachments = Pair<Int, Int>
 
 suspend fun ContextWrapper.exportRawDatabase(fileUri: Uri) {
     val (_, databaseCopy) = copyDatabase()
-    val database =
-        SQLiteDatabase.openDatabase(databaseCopy.path, null, SQLiteDatabase.OPEN_READONLY)
-    database
-        .rawQuery(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
-            arrayOf("BaseNote"),
-        )
-        .use { cursor ->
-            if (cursor.count < 1) {
-                throw IOException("Database does not contain 'BaseNote' table!")
+    try {
+        SQLiteDatabase.openDatabase(databaseCopy.path, null, SQLiteDatabase.OPEN_READONLY).use {
+            database ->
+            database
+                .rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                    arrayOf("BaseNote"),
+                )
+                .use { cursor ->
+                    if (cursor.count < 1) {
+                        throw IOException("Database does not contain 'BaseNote' table!")
+                    }
+                }
+        }
+        val outputStream =
+            contentResolver.openOutputStream(fileUri)
+                ?: throw IOException("Failed to open output stream for $fileUri")
+        outputStream.use { outputStream ->
+            FileInputStream(databaseCopy).use { inputStream ->
+                inputStream.copyToLarge(outputStream)
+                outputStream.flush()
             }
         }
-    val outputStream =
-        contentResolver.openOutputStream(fileUri)
-            ?: throw IOException("Failed to open output stream for $fileUri")
-    outputStream.use { outputStream ->
-        FileInputStream(databaseCopy).use { inputStream ->
-            inputStream.copyToLarge(outputStream)
-            outputStream.flush()
-        }
-    }
-    try {
+    } finally {
+        // Also after an error: the copy can be a decrypted copy of the database.
         databaseCopy.delete()
-    } catch (e: Exception) {
-        log(
-            TAG,
-            msg = "Failed to delete raw db copy file: '${databaseCopy.absolutePath}'",
-            throwable = e,
-        )
     }
     contentResolver.query(fileUri, null, null, null, null)?.use { cursor ->
         val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -377,12 +379,14 @@ suspend fun ContextWrapper.exportAsZip(
 ): NotesAndAttachments {
     backupProgress?.value = BackupProgress(indeterminate = true)
     val tempFile = createTempFile("export", "tmp", cacheDir)
+    var databaseCopy: File? = null
     try {
-        val zipFile =
-            ZipFile(tempFile, if (password != PASSWORD_EMPTY) password.toCharArray() else null)
+        // An empty password is no password: zip4j cannot encrypt with it.
+        val encrypt = password != PASSWORD_EMPTY && password.isNotEmpty()
+        val zipFile = ZipFile(tempFile, if (encrypt) password.toCharArray() else null)
         val zipParameters =
             ZipParameters().apply {
-                isEncryptFiles = password != PASSWORD_EMPTY
+                isEncryptFiles = encrypt
                 if (!compress) {
                     compressionLevel = CompressionLevel.NO_COMPRESSION
                 }
@@ -391,13 +395,16 @@ suspend fun ContextWrapper.exportAsZip(
                 }
             }
 
-        val (databaseOriginal, databaseCopy) = copyDatabase()
-        zipFile.addFile(databaseCopy, zipParameters.copy(DATABASE_NAME))
+        val (databaseOriginal, copy) = copyDatabase()
+        databaseCopy = copy
+        zipFile.addFile(copy, zipParameters.copy(DATABASE_NAME))
 
         val totalNotes = databaseOriginal.getBaseNoteDao().count()
         val images = databaseOriginal.getBaseNoteDao().getAllImages().toFileAttachments()
         val files = databaseOriginal.getBaseNoteDao().getAllFiles().toFileAttachments()
-        val audios = databaseOriginal.getBaseNoteDao().getAllAudios()
+        // One entry per note: count the recordings, not the notes.
+        val audios =
+            databaseOriginal.getBaseNoteDao().getAllAudios().flatMap { Converters.jsonToAudios(it) }
         val totalAttachments = images.count() + files.count() + audios.size
         backupProgress?.value =
             BackupProgress(
@@ -428,36 +435,32 @@ suspend fun ContextWrapper.exportAsZip(
             counter,
             missingAttachments,
         )
-        audios
-            .asSequence()
-            .flatMap { string -> Converters.jsonToAudios(string) }
-            .forEach { audio ->
-                try {
-                    if (
-                        !backupAttachmentFile(
-                            this,
-                            zipFile,
-                            zipParameters,
-                            SUBFOLDER_AUDIOS,
-                            audio.name,
-                        )
-                    ) {
-                        missingAttachments.add("Audio: ${audio.name}")
-                    }
-                } catch (exception: Exception) {
-                    log(TAG, throwable = exception)
-                } finally {
-                    backupProgress?.value =
-                        BackupProgress(
-                            counter.incrementAndGet(),
-                            totalAttachments,
-                            countSuffix =
-                                getQuantityString(R.plurals.attachments, totalAttachments),
-                        )
+        audios.forEach { audio ->
+            try {
+                if (
+                    !backupAttachmentFile(
+                        this,
+                        zipFile,
+                        zipParameters,
+                        SUBFOLDER_AUDIOS,
+                        audio.name,
+                    )
+                ) {
+                    missingAttachments.add("Audio: ${audio.name}")
                 }
+            } catch (exception: Exception) {
+                log(TAG, throwable = exception)
+            } finally {
+                backupProgress?.value =
+                    BackupProgress(
+                        counter.incrementAndGet(),
+                        totalAttachments,
+                        countSuffix = getQuantityString(R.plurals.attachments, totalAttachments),
+                    )
             }
+        }
         try {
-            zipFile.verify(databaseCopy)
+            zipFile.verify(copy)
         } catch (e: ZipVerificationException) {
             log(TAG, throwable = e)
             if (retryOnFail) {
@@ -487,6 +490,11 @@ suspend fun ContextWrapper.exportAsZip(
         if (sourceMd5 == null || targetMd5 == null || !targetMd5.contentEquals(sourceMd5)) {
             log(TAG, stackTrace = "Exported zipFile '$fileUri' has wrong MD5 hash!")
             if (retryOnFail) {
+                // The retry writes the same file again: it must not be deleted before.
+                zipFile.file.delete()
+                log(TAG, stackTrace = "Retrying to export ZIP to $fileUri...")
+                return exportAsZip(fileUri, compress, password, backupProgress, false)
+            } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
                         contentResolver.delete(fileUri, null)
@@ -494,25 +502,12 @@ suspend fun ContextWrapper.exportAsZip(
                         log(TAG, msg = "Deleting $fileUri failed", throwable = e)
                     }
                 }
-                zipFile.file.delete()
-                log(TAG, stackTrace = "Retrying to export ZIP to $fileUri...")
-                return exportAsZip(fileUri, compress, password, backupProgress, false)
-            } else {
                 throw IOException(
                     "exportAsZip failed because created '$fileUri' has wrong or unverifiable MD5 hash!"
                 )
             }
         }
         zipFile.file.delete()
-        try {
-            databaseCopy.delete()
-        } catch (e: Exception) {
-            log(
-                TAG,
-                msg = "Failed to delete db copy file: '${databaseCopy.absolutePath}'",
-                throwable = e,
-            )
-        }
         backupProgress?.value = BackupProgress(inProgress = false)
         // Post skipped attachments notification if any were missing
         if (missingAttachments.isNotEmpty()) {
@@ -521,6 +516,8 @@ suspend fun ContextWrapper.exportAsZip(
         return Pair(totalNotes, totalAttachments)
     } finally {
         tempFile.delete()
+        // Also after an error: the copy can be a decrypted copy of the database.
+        databaseCopy?.delete()
     }
 }
 
@@ -988,9 +985,11 @@ private fun ContextWrapper.tryPostErrorNotification(e: Throwable) {
             manager.notify(NOTIFICATION_ID, notificationBuilder.build())
         }
     }
+    // Before Android 13 there is no notification permission: checkSelfPermission denies it.
     if (
-        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
-            PackageManager.PERMISSION_GRANTED
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
     ) {
         postErrorNotification(e)
     }

@@ -3,7 +3,6 @@ package com.philkes.notallyx.data.imports.evernote
 import android.app.Application
 import android.net.Uri
 import android.util.Base64
-import android.webkit.MimeTypeMap
 import com.philkes.notallyx.R
 import com.philkes.notallyx.data.imports.ExternalImporter
 import com.philkes.notallyx.data.imports.ImportException
@@ -20,6 +19,7 @@ import com.philkes.notallyx.data.model.ListItem
 import com.philkes.notallyx.data.model.NoteViewMode
 import com.philkes.notallyx.data.model.Type
 import com.philkes.notallyx.presentation.view.misc.Progress
+import com.philkes.notallyx.utils.getFileName
 import com.philkes.notallyx.utils.log
 import com.philkes.notallyx.utils.startsWithAnyOf
 import com.philkes.notallyx.utils.write
@@ -45,7 +45,9 @@ class EvernoteImporter : ExternalImporter {
         progress: MutableStateFlow<Progress?>?,
     ): Pair<List<BaseNote>, File> {
         progress?.value = ImportProgress(indeterminate = true)
-        if (MimeTypeMap.getFileExtensionFromUrl(source.toString()) != "enex") {
+        // A document from a picker can have an id without the file name: use its display name.
+        val name = app.getFileName(source) ?: source.toString()
+        if (!name.endsWith(".enex", ignoreCase = true)) {
             throw ImportException(
                 R.string.invalid_evernote,
                 IllegalArgumentException("Provided file is not in ENEX format"),
@@ -162,8 +164,8 @@ fun EvernoteNote.mapToBaseNote(firstResourceIndex: Int = 0): BaseNote {
         color = BaseNote.COLOR_DEFAULT, // TODO: possible in Evernote?
         title = title,
         pinned = false, // not exported from Evernote
-        timestamp = parseTimestamp(created),
-        modifiedTimestamp = parseTimestamp(updated),
+        timestamp = parseTimestamp(created.orEmpty()),
+        modifiedTimestamp = parseTimestamp(updated ?: created.orEmpty()),
         labels = tag.map { it.name },
         body = body,
         spans = spans,

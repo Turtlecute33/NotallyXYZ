@@ -73,6 +73,12 @@ class SyncManager private constructor(private val app: Application) {
     @Volatile private var key: String? = null
 
     /**
+     * Sync stopped after an error that a new try cannot fix (PROTOCOL.md, section 6): no live
+     * updates, no automatic syncs. "Sync now" and a new setup start it again.
+     */
+    @Volatile private var halted = false
+
+    /**
      * Sync was set up, but the Keystore cannot give the key back. Sync is off until it is entered.
      */
     @Volatile
@@ -84,6 +90,13 @@ class SyncManager private constructor(private val app: Application) {
 
     val isEnabled: Boolean
         get() = !key.isNullOrEmpty() && preferences.syncServerUrl.value.isNotEmpty()
+
+    /**
+     * False if the last sync failed in a way that a new try soon cannot fix: sync is off, the key
+     * cannot be read, sync stopped after an error, or the server storage is full.
+     */
+    val canRetry: Boolean
+        get() = isEnabled && !halted && mutableState.value.error != QUOTA_EXCEEDED
 
     private val context: ContextWrapper
         get() = app
@@ -133,7 +146,7 @@ class SyncManager private constructor(private val app: Application) {
     @Synchronized
     fun setForeground(value: Boolean) {
         foreground = value
-        if (value && isEnabled) {
+        if (value && isEnabled && !halted) {
             if (liveJob?.isActive != true) liveJob = scope.launch { liveUpdates() }
         } else {
             liveJob?.cancel()
@@ -152,8 +165,9 @@ class SyncManager private constructor(private val app: Application) {
         if (isEnabled) requestSync(LOCAL_CHANGE_DELAY_MS)
     }
 
+    @Synchronized
     fun requestSync(delayMs: Long = 0, onlyIfDirty: Boolean = false) {
-        if (!isEnabled) return
+        if (!isEnabled || halted) return
         // A new request replaces the waiting one, but does not make it smaller.
         if (!onlyIfDirty) fullSyncPending = true
         scheduled?.cancel()
@@ -163,6 +177,19 @@ class SyncManager private constructor(private val app: Application) {
         }
     }
 
+    /** "Sync now": one try, also after an error that stopped sync. */
+    fun syncNow() {
+        halted = false
+        setForeground(foreground)
+        requestSync()
+    }
+
+    /**
+     * Runs [block] while no sync runs, e.g. while the database files are moved or encrypted. A sync
+     * that runs now ends first.
+     */
+    suspend fun <T> withoutSync(block: suspend () -> T): T = mutex.withLock { block() }
+
     /**
      * @param onlyIfDirty sync only if there are local changes. Checked after a running sync ends.
      * @return true on success.
@@ -170,8 +197,10 @@ class SyncManager private constructor(private val app: Application) {
     suspend fun sync(onlyIfDirty: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
             if (loadKey().isEmpty() || !isEnabled) return@withContext false
-            val database = NotallyDatabase.getDatabase(context).value ?: return@withContext false
             mutex.withLock {
+                if (halted) return@withLock false
+                // Read under the lock: [withoutSync] can replace the database while this waits.
+                val database = NotallyDatabase.getDatabase(context).value ?: return@withLock false
                 if (onlyIfDirty && !fullSyncPending && SyncStore(database).outboxSize() == 0) {
                     return@withLock true
                 }
@@ -193,12 +222,21 @@ class SyncManager private constructor(private val app: Application) {
                         ) {
                             lastBlobCheck = now
                         }
-                        if (consistent && now - lastGc > GC_INTERVAL_MS) {
-                            engine.collectGarbage()
+                        if (
+                            consistent && now - lastGc > GC_INTERVAL_MS && engine.collectGarbage()
+                        ) {
                             SyncStore(database).setMeta(META_GC, now.toString())
                         }
                         if (consistent) preferences.syncLastSuccess.save(now)
-                        mutableState.value = State(error = if (consistent) null else INCOMPLETE)
+                        mutableState.value =
+                            State(
+                                error =
+                                    when {
+                                        !consistent -> INCOMPLETE
+                                        engine.tooLarge -> TOO_LARGE
+                                        else -> null
+                                    }
+                            )
                         consistent
                     } catch (e: Exception) {
                         // Only the class and the stack: a message can hold note content.
@@ -210,7 +248,9 @@ class SyncManager private constructor(private val app: Application) {
                                 stackTrace = e.stackTrace.joinToString("\n") { "\tat $it" },
                             )
                         }
-                        mutableState.value = State(error = errorCode(e))
+                        val code = errorCode(e)
+                        if (code in HALTING) halted = true
+                        mutableState.value = State(error = code)
                         false
                     }
                 }
@@ -227,20 +267,28 @@ class SyncManager private constructor(private val app: Application) {
     private suspend fun liveUpdates() {
         sync()
         var backoff = 5_000L
-        while (currentCoroutineContext().isActive && foreground && isEnabled) {
+        while (currentCoroutineContext().isActive && foreground && isEnabled && !halted) {
             try {
                 val database = NotallyDatabase.getDatabase(context).value ?: break
-                val cursor =
-                    SyncStore(database).getMeta(SyncEngine.META_CURSOR)?.toLongOrNull() ?: 0L
+                val store = SyncStore(database)
+                val cursor = store.getMeta(SyncEngine.META_CURSOR)?.toLongOrNull() ?: 0L
                 val keys = SyncCrypto.deriveKeys(requireNotNull(SyncCrypto.parseKey(loadKey())))
                 val page =
                     SyncApi(preferences.syncServerUrl.value, keys.bearer)
                         .changes(cursor, 1, LIVE_WAIT_S)
-                if (page.changes.isNotEmpty() && foreground && !sync()) {
+                // A push moves the cursor over its own changes: then they are known already.
+                val known = store.getMeta(SyncEngine.META_CURSOR)?.toLongOrNull() ?: 0L
+                if (page.changes.isNotEmpty() && page.seq > known && foreground && !sync()) {
                     throw IOException("sync failed")
                 }
                 backoff = 5_000L
             } catch (e: Exception) {
+                val code = errorCode(e)
+                if (code in HALTING) {
+                    halted = true
+                    mutableState.value = State(error = code)
+                    break
+                }
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(5 * 60_000L)
             }
@@ -303,6 +351,7 @@ class SyncManager private constructor(private val app: Application) {
         preferences.syncKey.save(display)
         key = display
         keyUnreadable = false
+        halted = false
         updatePeriodicWork()
         setForeground(foreground)
         requestSync()
@@ -370,8 +419,13 @@ class SyncManager private constructor(private val app: Application) {
     companion object {
         private const val TAG = "SyncManager"
         const val INCOMPLETE = "incomplete"
+        /** A note is larger than the server takes. The other changes are synced. */
+        const val TOO_LARGE = "note_too_large"
+        private const val QUOTA_EXCEEDED = "quota_exceeded"
         private val SERVER_ERRORS =
             setOf("invalid_invite", "signup_disabled", "accounts_limit", "cursor_ahead")
+        /** Errors after which sync stops until the user acts (PROTOCOL.md, section 6). */
+        private val HALTING = setOf("unauthorized", "cursor_ahead")
 
         /** A short code for [e] that Settings shows as text. Never the message or the class. */
         fun errorCode(e: Throwable): String =
@@ -383,7 +437,7 @@ class SyncManager private constructor(private val app: Application) {
                         in 300..399 -> "redirect"
                         401 -> "unauthorized"
                         429 -> "rate_limited"
-                        507 -> "quota_exceeded"
+                        507 -> QUOTA_EXCEEDED
                         else -> e.error?.takeIf { it in SERVER_ERRORS } ?: "http_${e.code}"
                     }
                 is UnknownHostException -> "unknown_host"
@@ -416,6 +470,9 @@ class SyncManager private constructor(private val app: Application) {
 }
 
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result =
-        if (SyncManager.get(applicationContext).sync()) Result.success() else Result.retry()
+    override suspend fun doWork(): Result {
+        val sync = SyncManager.get(applicationContext)
+        // No early retry when a new try cannot help. The next period still runs.
+        return if (sync.sync() || !sync.canRetry) Result.success() else Result.retry()
+    }
 }

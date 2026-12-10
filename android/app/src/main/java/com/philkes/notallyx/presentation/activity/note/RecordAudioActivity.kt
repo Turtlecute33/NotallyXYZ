@@ -16,6 +16,7 @@ import com.philkes.notallyx.databinding.ActivityRecordAudioBinding
 import com.philkes.notallyx.presentation.activity.LockedActivity
 import com.philkes.notallyx.presentation.collectIn
 import com.philkes.notallyx.presentation.dp
+import com.philkes.notallyx.presentation.showToast
 import com.philkes.notallyx.utils.audio.AudioRecordService
 import com.philkes.notallyx.utils.audio.LocalBinder
 import com.philkes.notallyx.utils.audio.Status
@@ -129,14 +130,21 @@ class RecordAudioActivity : LockedActivity<ActivityRecordAudioBinding>() {
     }
 
     private fun discard(service: AudioRecordService) {
+        // A second tap while the screen closes must not stop the recorder again.
+        if (isFinishing) return
         service.stop()
         getTempAudioFile().delete()
         finish()
     }
 
     private fun stopRecording(service: AudioRecordService) {
-        service.stop()
-        setResult(RESULT_OK)
+        if (isFinishing) return
+        if (service.stop()) {
+            setResult(RESULT_OK)
+        } else {
+            getTempAudioFile().delete()
+            showToast(R.string.recording_too_short)
+        }
         finish()
     }
 

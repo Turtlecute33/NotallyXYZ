@@ -339,6 +339,7 @@
     <string name="ready_to_record">Ready to record</string>
     <string name="record_audio">Record audio</string>
     <string name="recording">Recording…</string>
+    <string name="recording_too_short">The recording is too short</string>
     <string name="redo">Redo</string>
     <string name="reimport_database">Reimport DB</string>
     <string name="reimport_database_failed">Reimporting Database failed</string>
@@ -479,6 +480,7 @@
     <string name="sync_error_server">Server error (HTTP %1$s). Try again later.</string>
     <string name="sync_error_cursor_ahead">The server has older data than this device. Disconnect and connect sync again.</string>
     <string name="sync_error_incomplete">Other devices changed notes during the sync. Sync tries again later.</string>
+    <string name="sync_error_note_too_large">A note is larger than 8 MB and cannot sync. Make it shorter.</string>
     <string name="sync_error_key_lost">Enter the sync key again</string>
     <string name="sync_clear_data_warning">Sync is on: this also deletes the notes on the server and on your other devices. To remove them only here, first disconnect sync.</string>
 </resources>

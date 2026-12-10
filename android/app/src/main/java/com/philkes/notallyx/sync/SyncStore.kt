@@ -161,15 +161,15 @@ class SyncStore(private val database: NotallyDatabase) {
             buildSet { while (c.moveToNext()) c.getString(0).toLongOrNull()?.let { add(it) } }
         }
 
-    /** Ids of the notes that are not in [linked], by title. */
-    fun unlinkedNoteIdsByTitle(linked: Set<Long>): Map<String, List<Long>> =
-        db.query("SELECT id, title FROM BaseNote").use { c ->
-            val out = HashMap<String, MutableList<Long>>()
-            while (c.moveToNext()) {
-                val id = c.getLong(0)
-                if (id !in linked) out.getOrPut(c.getString(1) ?: "") { ArrayList() }.add(id)
+    /** Ids of the notes that are not in [linked]. */
+    fun unlinkedNoteIds(linked: Set<Long>): List<Long> =
+        db.query("SELECT id FROM BaseNote").use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val id = c.getLong(0)
+                    if (id !in linked) add(id)
+                }
             }
-            out
         }
 
     fun noteIdsWithLinks(): List<Long> =

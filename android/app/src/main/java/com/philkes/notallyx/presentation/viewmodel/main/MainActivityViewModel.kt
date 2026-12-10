@@ -45,10 +45,6 @@ class MainActivityViewModel(app: Application, val preferences: NotallyXPreferenc
         viewModelScope.launch { NotallyDatabase.getDatabase(app).collect { init(it) } }
     }
 
-    fun startObserving() {
-        viewModelScope.launch { NotallyDatabase.getDatabase(getApplication()).collect { init(it) } }
-    }
-
     private fun init(database: NotallyDatabase?) {
         if (database == null) return
         this.database = database

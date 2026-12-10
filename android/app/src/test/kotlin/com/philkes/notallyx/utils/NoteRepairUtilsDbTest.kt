@@ -1,24 +1,22 @@
 package com.philkes.notallyx.utils
 
 import android.content.Context
+import android.database.sqlite.SQLiteBlobTooBigException
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.philkes.notallyx.data.NotallyDatabase
 import com.philkes.notallyx.data.dao.BaseNoteDao
-import com.philkes.notallyx.data.dao.BaseNoteDao.Companion.MAX_BODY_CHAR_LENGTH
-import com.philkes.notallyx.data.model.BaseNote
-import com.philkes.notallyx.data.model.ColorString
+import com.philkes.notallyx.data.imports.google.GoogleKeepImporterTest.Companion.createBaseNote
 import com.philkes.notallyx.data.model.FileAttachment
-import com.philkes.notallyx.data.model.Folder
-import com.philkes.notallyx.data.model.ListItem
-import com.philkes.notallyx.data.model.NoteViewMode
 import com.philkes.notallyx.data.model.Reminder
 import com.philkes.notallyx.data.model.SpanRepresentation
 import com.philkes.notallyx.data.model.Type
+import com.philkes.notallyx.test.createListItem
+import java.util.Date
 import kotlinx.coroutines.runBlocking
+import org.assertj.core.api.Assertions.assertThat
+import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.After
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -47,48 +45,58 @@ class NoteRepairUtilsDbTest {
         db.close()
     }
 
-    private fun oversizedNote(): BaseNote {
-        val body = "x".repeat(MAX_BODY_CHAR_LENGTH + 50)
-        // Span goes beyond the max and should be clipped to MAX after repair
-        val spans = listOf(SpanRepresentation(10, MAX_BODY_CHAR_LENGTH + 20, bold = true))
-        return BaseNote(
-            id = 0,
-            type = Type.NOTE,
-            folder = Folder.NOTES,
-            color = "DEFAULT" as ColorString,
-            title = "Oversized",
-            pinned = false,
-            timestamp = 0L,
-            modifiedTimestamp = 0L,
-            labels = emptyList(),
-            body = body,
-            spans = spans,
-            items = emptyList<ListItem>(),
-            images = emptyList<FileAttachment>(),
-            files = emptyList<FileAttachment>(),
-            audios = emptyList(),
-            reminders = emptyList<Reminder>(),
-            viewMode = NoteViewMode.EDIT,
-            isPinnedToStatus = false,
-        )
-    }
+    private val image = FileAttachment("image.png", "image.png", "image/png")
+    private val reminder = Reminder(1, Date(), null)
 
     @Test
-    fun truncateBodyAndFixSpans_clipsBodyAndSpans() = runBlocking {
-        val id = dao.insert(oversizedNote())
+    fun `a list too large to read is split into lists and keeps every item`() =
+        runBlocking<Unit> {
+            val bodies = List(3000) { "$it ".padEnd(1000, 'x') }
+            val id =
+                dao.insert(
+                    createBaseNote(
+                        title = "List",
+                        type = Type.LIST,
+                        items = bodies.map { createListItem(it) },
+                        images = listOf(image),
+                        reminders = listOf(reminder),
+                    )
+                )
+            assertThatThrownBy { dao.get(id) }.isInstanceOf(SQLiteBlobTooBigException::class.java)
 
-        // Sanity: inserted body is oversized in this in-memory DB context
-        var before = dao.get(id)!!
-        assertTrue(before.body.length > MAX_BODY_CHAR_LENGTH)
-        assertTrue(before.spans.first().end > MAX_BODY_CHAR_LENGTH)
+            NoteRepairUtils.splitOversizedRow(db, id)
 
-        NoteRepairUtils.truncateBodyAndFixSpans(dao, id)
+            val notes = dao.getAll().sortedBy { it.id }
+            assertThat(notes.size).isGreaterThan(1)
+            assertThat(notes.first().id).isEqualTo(id)
+            assertThat(notes.flatMap { it.items }.map { it.body }).isEqualTo(bodies)
+            assertThat(notes.drop(1).map { it.title }).allMatch { it.startsWith("List (") }
+            // The attachments and reminders stay with the first part only.
+            assertThat(notes.first().images).containsExactly(image)
+            assertThat(notes.first().reminders).containsExactly(reminder)
+            assertThat(notes.drop(1)).allMatch { it.images.isEmpty() && it.reminders.isEmpty() }
+        }
 
-        val after = dao.get(id)!!
-        assertEquals(MAX_BODY_CHAR_LENGTH, after.body.length)
-        // Span should be clipped to end of body
-        val span = after.spans.first()
-        assertEquals(MAX_BODY_CHAR_LENGTH, span.end)
-        assertEquals(10, span.start)
-    }
+    @Test
+    fun `a text too large to read is split into notes and keeps all text`() =
+        runBlocking<Unit> {
+            val body = (0 until 400_000).joinToString(" ") { "$it" }
+            val id =
+                dao.insert(
+                    createBaseNote(
+                        title = "Text",
+                        body = body,
+                        spans = listOf(SpanRepresentation(0, 5, bold = true)),
+                    )
+                )
+            assertThatThrownBy { dao.get(id) }.isInstanceOf(SQLiteBlobTooBigException::class.java)
+
+            NoteRepairUtils.splitOversizedRow(db, id)
+
+            val notes = dao.getAll().sortedBy { it.id }
+            assertThat(notes.size).isGreaterThan(1)
+            val text = notes.joinToString("") { it.body.removeSuffix(NoteSplitUtils.LINK_TEXT) }
+            assertThat(text).isEqualTo(body)
+            assertThat(notes.first().spans).contains(SpanRepresentation(0, 5, bold = true))
+        }
 }

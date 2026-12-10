@@ -87,21 +87,31 @@ class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
         return super.getText()!!.substring(spanStart, spanEnd)
     }
 
+    /**
+     * Start and end of the selection in text order. A selection made backwards (e.g. with
+     * Shift+Left) has its [getSelectionStart] after its [getSelectionEnd].
+     */
+    private val selectionMin: Int
+        get() = minOf(selectionStart, selectionEnd)
+
+    private val selectionMax: Int
+        get() = maxOf(selectionStart, selectionEnd)
+
     fun getSelectionText(): String? {
         if (selectionStart == -1 || selectionEnd == -1) {
             return null
         }
-        return super.getText()!!.substring(selectionStart, selectionEnd)
+        return super.getText()!!.substring(selectionMin, selectionMax)
     }
 
-    fun getSpans(start: Int = selectionStart, end: Int = selectionEnd): Collection<CharacterStyle> {
+    fun getSpans(start: Int = selectionMin, end: Int = selectionMax): Collection<CharacterStyle> {
         return super.getText()?.getSpans(start, end, CharacterStyle::class.java)?.toList()
             ?: listOf()
     }
 
     fun getSpans(
-        start: Int = selectionStart,
-        end: Int = selectionEnd,
+        start: Int = selectionMin,
+        end: Int = selectionMax,
         type: TextStyleType,
     ): Collection<CharacterStyle> {
         val spans = getSpans(start, end)
@@ -116,8 +126,8 @@ class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
     }
 
     fun clearFormatting(
-        start: Int = selectionStart,
-        end: Int = selectionEnd,
+        start: Int = selectionMin,
+        end: Int = selectionMax,
         type: TextStyleType? = null,
     ) {
         changeTextWithHistory { text ->
@@ -225,8 +235,8 @@ class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
 
     fun applySpan(
         span: CharacterStyle,
-        start: Int = selectionStart,
-        end: Int = selectionEnd,
+        start: Int = selectionMin,
+        end: Int = selectionMax,
         pushChange: Boolean = true,
     ) {
         if (pushChange) {
@@ -309,8 +319,8 @@ class StylableEditTextWithHistory(context: Context, attrs: AttributeSet) :
                 return@showLinkDialog
             }
             this.changeTextWithHistory { text ->
-                val start = this.selectionStart
-                text.replace(start, this.selectionEnd, displayTextAfter)
+                val start = this.selectionMin
+                text.replace(start, this.selectionMax, displayTextAfter)
                 text.setSpan(
                     URLSpan(urlAfter),
                     start,

@@ -13,6 +13,7 @@ import com.philkes.notallyx.data.NotallyDatabase
 import com.philkes.notallyx.data.dao.BaseNoteDao
 import com.philkes.notallyx.data.dao.CommonDao
 import com.philkes.notallyx.data.dao.LabelDao
+import com.philkes.notallyx.data.dao.MAX_QUERY_IDS
 import com.philkes.notallyx.data.imports.ImportException
 import com.philkes.notallyx.data.imports.ImportSource
 import com.philkes.notallyx.data.imports.NotesImporter
@@ -255,10 +256,12 @@ class SettingsViewModel(
     }
 
     private suspend fun deleteBaseNotes(ids: LongArray): Collection<BaseNote> {
-        val notes = withContext(Dispatchers.IO) { baseNoteDao.getByIds(ids) }
+        // Android 11 and older allow at most 999 values in one query.
+        val chunks = ids.toList().chunked(MAX_QUERY_IDS).map { it.toLongArray() }
+        val notes = withContext(Dispatchers.IO) { chunks.flatMap { baseNoteDao.getByIds(it) } }
         app.cancelPinAndReminders(notes)
         return withContext(Dispatchers.IO) {
-            baseNoteDao.delete(ids)
+            chunks.forEach { baseNoteDao.delete(it) }
             return@withContext notes
         }
     }

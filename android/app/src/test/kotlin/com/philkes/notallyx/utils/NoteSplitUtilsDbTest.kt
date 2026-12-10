@@ -117,6 +117,26 @@ class NoteSplitUtilsDbTest {
     }
 
     @Test
+    fun splitParts_keepAttachmentsAndRemindersOnTheFirstPartOnly() = runBlocking {
+        val image = FileAttachment("image.png", "image.png", "image/png")
+        val reminder = Reminder(1, java.util.Date(), null)
+        val original =
+            base("x".repeat(MAX_BODY_CHAR_LENGTH * 2))
+                .copy(images = listOf(image), reminders = listOf(reminder), isPinnedToStatus = true)
+
+        val (firstId, _) = NoteSplitUtils.splitAndInsertForImport(original, dao)
+
+        val notes = dao.getAll()
+        assertEquals(3, notes.size)
+        val (first, others) = notes.partition { it.id == firstId }
+        assertEquals(listOf(image), first.single().images)
+        assertEquals(listOf(reminder), first.single().reminders)
+        assertTrue(first.single().isPinnedToStatus)
+        assertTrue(others.all { it.images.isEmpty() && it.reminders.isEmpty() })
+        assertTrue(others.none { it.isPinnedToStatus })
+    }
+
+    @Test
     fun backupImportReadsTheWholeLongBody() {
         val context = ApplicationProvider.getApplicationContext<Application>()
         val file = File(context.cacheDir, "long-body-backup.db")

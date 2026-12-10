@@ -3,6 +3,7 @@ package com.philkes.notallyx.utils
 import android.util.Patterns
 import java.util.Calendar
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 fun CharSequence.truncate(limit: Int): CharSequence {
@@ -140,9 +141,14 @@ fun <T : Enum<T>> Class<T>.deserializeEnums(data: String): List<T> {
     }
 }
 
-fun uniqueCurrentMillis(): Long {
-    Thread.sleep(1)
-    return System.currentTimeMillis()
+private val lastUniqueMillis = AtomicLong(0)
+
+/**
+ * The current time, but larger than the value of the last call. No sleep: "check all" calls this
+ * for every item on the main thread.
+ */
+fun uniqueCurrentMillis(): Long = lastUniqueMillis.updateAndGet { last ->
+    maxOf(System.currentTimeMillis(), last + 1)
 }
 
 typealias Seconds = Long

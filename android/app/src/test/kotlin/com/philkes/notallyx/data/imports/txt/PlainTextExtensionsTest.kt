@@ -125,4 +125,20 @@ class PlainTextExtensionsTest {
                 "🏋️ 5:00 PM - Gym Session",
             )
     }
+
+    @Test
+    fun `extractListItems blank lines and CRLF do not make children`() {
+        val text = "- [ ] One\r\n\r\n- [x] Two\r\n  - [ ] Child"
+
+        val syntax = text.findListSyntaxRegex()
+        assertNotNull(syntax)
+        val items = text.extractListItems(syntax!!)
+        assertThat(items)
+            .extracting("body", "checked", "isChild")
+            .containsExactly(
+                Tuple("One", false, false),
+                Tuple("Two", true, false),
+                Tuple("Child", false, true),
+            )
+    }
 }

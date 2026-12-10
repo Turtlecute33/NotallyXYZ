@@ -14,6 +14,7 @@ import com.philkes.notallyx.data.model.Type
 import com.philkes.notallyx.presentation.viewmodel.preference.Constants.PASSWORD_EMPTY
 import com.philkes.notallyx.utils.backup.importPreferences
 import com.philkes.notallyx.utils.getExternalBackupsDirectory
+import com.philkes.notallyx.utils.log
 import com.philkes.notallyx.utils.toCamelCase
 import org.json.JSONArray
 import org.json.JSONObject
@@ -188,6 +189,18 @@ class NotallyXPreferences private constructor(private val context: ContextWrappe
         )
     }
 
+    /**
+     * Null if the encrypted preferences cannot be opened, for example after a key store error. Then
+     * no backup is written: it would have no password.
+     */
+    fun backupPasswordOrNull(): String? =
+        try {
+            backupPassword.value
+        } catch (e: Exception) {
+            context.log(TAG, msg = "Cannot read the backup password", throwable = e)
+            null
+        }
+
     val syncServerUrl = StringPreference(SYNC_SERVER_URL, preferences, "")
     val syncLastSuccess = LongPreference(SYNC_LAST_SUCCESS, preferences, 0L)
 
@@ -337,14 +350,50 @@ class NotallyXPreferences private constructor(private val context: ContextWrappe
         return jsonObject.toString(4)
     }
 
+    /**
+     * The data schema and the widgets belong to the data on this device, not to the settings of
+     * another one.
+     */
+    private fun isImportIgnored(key: String) =
+        key in importExportIgnored ||
+            key == dataSchemaId.key ||
+            key.startsWith("widget:") ||
+            key.startsWith("widgetNoteType:")
+
     fun import(context: Context, uri: Uri) =
-        context.importPreferences(uri, preferences.edit(), importExportIgnored).also { reload() }
+        context
+            .importPreferences(
+                uri,
+                preferences.edit(),
+                ::isImportIgnored,
+                floatKeys = setOf(textSizeNoteEditor.key, textSizeOverview.key),
+                longKeys = setOf(periodicBackupLastExecution.key),
+            )
+            .also { reload() }
 
     fun reset() {
+        // Sync stays set up: its key is the only way to read the notes on the server.
+        val serverUrl = syncServerUrl.value
+        val lastSync = syncLastSuccess.value
+        val key =
+            try {
+                syncKey.value
+            } catch (_: Exception) {
+                ""
+            }
         preferences.edit().clear().commit()
         try {
             encryptedPreferences.edit().clear().apply()
         } catch (_: Exception) {}
+        if (serverUrl.isNotEmpty()) {
+            syncServerUrl.save(serverUrl)
+            syncLastSuccess.save(lastSync)
+        }
+        if (key.isNotEmpty()) {
+            try {
+                syncKey.save(key)
+            } catch (_: Exception) {}
+        }
         backupsFolder.refresh()
         dataInPublicFolder.refresh()
         theme.refresh()
@@ -411,9 +460,8 @@ class NotallyXPreferences private constructor(private val context: ContextWrappe
         fun getInstance(context: ContextWrapper): NotallyXPreferences {
             return instance
                 ?: synchronized(this) {
-                    val instance = NotallyXPreferences(context)
-                    Companion.instance = instance
-                    return instance
+                    // Another thread can have made the instance while this one waited.
+                    instance ?: NotallyXPreferences(context).also { instance = it }
                 }
         }
 

@@ -116,7 +116,8 @@ abstract class NotallyDatabase : RoomDatabase() {
         fun getDatabase(context: ContextWrapper): StateFlow<NotallyDatabase?> {
             if (instance.value == null && !replacementInProgress) {
                 synchronized(this) {
-                    if (instance.value == null) {
+                    // A replacement can have started while this thread waited for the lock.
+                    if (instance.value == null && !replacementInProgress) {
                         if (isTestRunner()) {
                             instance.value = getTestDatabase(context)
                         } else {
@@ -140,8 +141,9 @@ abstract class NotallyDatabase : RoomDatabase() {
             }
         }
 
+        /** Synchronized: a [getDatabase] that holds the lock finishes its instance first. */
         fun startReplacement() {
-            replacementInProgress = true
+            synchronized(this) { replacementInProgress = true }
         }
 
         fun endReplacement() {

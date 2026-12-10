@@ -34,10 +34,12 @@ class DatePickerFragment(
 
         datePicker.addOnNegativeButtonClickListener { dismiss() }
 
-        datePicker.show(parentFragmentManager, "DatePicker")
+        datePicker.show(parentFragmentManager, DATE_PICKER_TAG)
         dismiss()
     }
 }
+
+internal const val DATE_PICKER_TAG = "DatePicker"
 
 /**
  * MaterialDatePicker shows the UTC day of its selection, so give it UTC midnight of the local day.

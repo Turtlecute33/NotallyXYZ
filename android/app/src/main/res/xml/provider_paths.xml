@@ -4,7 +4,7 @@
         name="exported"
         path="/exported" />
     <files-path
-        name="logs"
+        name="logs_internal"
         path="/logs" />
     <files-path
         name="attachments"

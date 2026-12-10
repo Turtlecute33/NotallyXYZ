@@ -452,40 +452,7 @@ open class NoteModel(
                 representations.add(representation)
             }
         }
-        return getFilteredRepresentations(ArrayList(representations))
-    }
-
-    private fun getFilteredRepresentations(
-        representations: ArrayList<SpanRepresentation>
-    ): ArrayList<SpanRepresentation> {
-        representations.forEachIndexed { index, representation ->
-            val match = representations.find { spanRepresentation ->
-                spanRepresentation.isEqualInSize(representation)
-            }
-            if (match != null && representations.indexOf(match) != index) {
-                if (match.bold) {
-                    representation.bold = true
-                }
-                if (match.link) {
-                    representation.link = true
-                    representation.linkData = match.linkData
-                }
-                if (match.italic) {
-                    representation.italic = true
-                }
-                if (match.monospace) {
-                    representation.monospace = true
-                }
-                if (match.strikethrough) {
-                    representation.strikethrough = true
-                }
-                val copy = ArrayList(representations)
-                copy[index] = representation
-                copy.remove(match)
-                return getFilteredRepresentations(copy)
-            }
-        }
-        return representations
+        return mergeSpansWithSameRange(representations.toList())
     }
 
     suspend fun removeReminder(reminder: Reminder) {
@@ -570,4 +537,37 @@ open class NoteModel(
         IMAGE,
         ANY,
     }
+}
+
+/**
+ * Merges the representations that have the same range into one with the styles of all of them. It
+ * is at the place of the last one of that range, and a link keeps the URL of the first link. This
+ * is one pass over [representations], with the same result as the merge one pair at a time before.
+ */
+internal fun mergeSpansWithSameRange(
+    representations: List<SpanRepresentation>
+): ArrayList<SpanRepresentation> {
+    val merged = HashMap<Pair<Int, Int>, SpanRepresentation>()
+    val lastIndex = HashMap<Pair<Int, Int>, Int>()
+    representations.forEachIndexed { index, representation ->
+        val range = Pair(representation.start, representation.end)
+        merged[range]?.let { earlier ->
+            if (earlier.bold) representation.bold = true
+            if (earlier.link) {
+                representation.link = true
+                representation.linkData = earlier.linkData
+            }
+            if (earlier.italic) representation.italic = true
+            if (earlier.monospace) representation.monospace = true
+            if (earlier.strikethrough) representation.strikethrough = true
+        }
+        merged[range] = representation
+        lastIndex[range] = index
+    }
+    val result = ArrayList<SpanRepresentation>(merged.size)
+    representations.forEachIndexed { index, representation ->
+        val range = Pair(representation.start, representation.end)
+        if (lastIndex[range] == index) result.add(representation)
+    }
+    return result
 }

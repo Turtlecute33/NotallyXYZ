@@ -161,4 +161,11 @@ class ModelExtensionsTest {
             json,
         )
     }
+
+    @Test
+    fun `readAtMost reads no more than the limit`() {
+        assertEquals("abc", "abcdef".reader().readAtMost(3))
+        assertEquals("ab", "ab".reader().readAtMost(3))
+        assertEquals(20_001, "a".repeat(50_000).reader().readAtMost(20_001).length)
+    }
 }

@@ -25,6 +25,7 @@ import com.philkes.notallyx.utils.getMimeType
 import com.philkes.notallyx.utils.isFileOrOwnProviderUri
 import com.philkes.notallyx.utils.log
 import java.io.File
+import java.io.Reader
 import java.text.DateFormat
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -270,17 +271,21 @@ fun BaseNote.toHtml(showDateCreated: Boolean, imagesRootFolder: File?) = buildSt
     if (images.isNotEmpty()) {
         append("<h3>Attached Images</h3>")
         images.forEach { image ->
+            // An image that is missing, for example not yet downloaded by sync, is left out.
             val file =
                 if (imagesRootFolder != null) File(imagesRootFolder, image.localName) else null
-            file?.readBytes()?.let { bytes ->
-                val base64String = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                val options = file.decodeToBitmap()
-                val width = options?.width
-                val height = options?.height
-                append(
-                    "<img src=\"data:image/jpeg;base64,$base64String\" alt=\"${image.originalName.escapeHtmlAttribute()}\"${options?.let { " width=\"$width\" height=\"$height\"" } ?: ""} />"
-                )
-            }
+            file
+                ?.takeIf { it.exists() }
+                ?.readBytes()
+                ?.let { bytes ->
+                    val base64String = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                    val options = file.decodeToBitmap()
+                    val width = options?.width
+                    val height = options?.height
+                    append(
+                        "<img src=\"data:image/jpeg;base64,$base64String\" alt=\"${image.originalName.escapeHtmlAttribute()}\"${options?.let { " width=\"$width\" height=\"$height\"" } ?: ""} />"
+                    )
+                }
         }
     }
     append("</body></html>")
@@ -469,7 +474,29 @@ fun Reminder.lastNotification(before: Date = Date()): Date? {
     if (repetition == null) {
         return dateTime
     }
-    repetition!!.months()?.let { months ->
+    val rep = repetition!!
+    if (rep.unit == RepetitionTimeUnit.MONTHS && rep.occurrence != null && rep.dayOfWeek != null) {
+        // The same occurrences as in nextNotification: the start, then the nth weekday of the
+        // months after it.
+        var last = dateTime
+        val month = dateTime.toCalendar()
+        repeat(2400) {
+            val target =
+                findOccurrenceInMonth(
+                        month.get(Calendar.YEAR),
+                        month.get(Calendar.MONTH),
+                        rep.occurrence!!,
+                        rep.dayOfWeek!!,
+                        dateTime.toCalendar(),
+                    )
+                    .time
+            if (!target.before(before)) return last
+            if (target.after(last)) last = target
+            month.add(Calendar.MONTH, rep.value)
+        }
+        return last
+    }
+    rep.months()?.let { months ->
         if (months <= 0) return null
         // Start at the occurrence in the month of 'before' (or the last one before that month).
         // If it is not before 'before', the previous one is: it is in an earlier month.
@@ -700,6 +727,18 @@ data class SharedNote(
     val files: List<FileAttachment>,
 )
 
+/** Reads at most [maxChars] chars. */
+internal fun Reader.readAtMost(maxChars: Int): String {
+    val text = StringBuilder()
+    val buffer = CharArray(8192)
+    while (text.length < maxChars) {
+        val read = read(buffer, 0, minOf(buffer.size, maxChars - text.length))
+        if (read == -1) break
+        text.appendRange(buffer, 0, read)
+    }
+    return text.toString()
+}
+
 fun Intent.generateBaseNote(context: ContextWrapper): SharedNote {
     // Never read this app's own files on behalf of another app.
     val dataUri = data?.takeUnless { context.isFileOrOwnProviderUri(it) }
@@ -717,7 +756,9 @@ fun Intent.generateBaseNote(context: ContextWrapper): SharedNote {
                     .getOrNull()
                     ?.use { inputStream ->
                         try {
-                            inputStream.bufferedReader().readText()
+                            // One char more than a note keeps shows that the text is cut. A
+                            // large file is not read completely into the memory.
+                            inputStream.bufferedReader().readAtMost(MAX_BODY_CHAR_LENGTH + 1)
                         } catch (e: Exception) {
                             context.log(
                                 tag = "",

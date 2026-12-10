@@ -47,12 +47,19 @@ class EditListActivity : EditActivity(Type.LIST) {
     }
 
     override fun finish() {
-        notallyModel.setItems(items.toMutableList() + (itemsChecked?.toMutableList() ?: listOf()))
+        setItemsOfModel()
         super.finish()
     }
 
     override fun updateModel() {
         super.updateModel()
+        setItemsOfModel()
+    }
+
+    private fun setItemsOfModel() {
+        // Before the note is loaded there is no list yet. After a convert to a text note the
+        // items are in its body: the list must not put them back.
+        if (adapter == null || notallyModel.type != Type.LIST) return
         notallyModel.setItems(items.toMutableList() + (itemsChecked?.toMutableList() ?: listOf()))
     }
 

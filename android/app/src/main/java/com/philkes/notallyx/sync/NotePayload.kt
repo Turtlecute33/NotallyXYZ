@@ -4,6 +4,7 @@ import com.philkes.notallyx.data.model.BaseNote
 import com.philkes.notallyx.data.model.Converters
 import com.philkes.notallyx.data.model.Folder
 import com.philkes.notallyx.data.model.NoteViewMode
+import com.philkes.notallyx.data.model.SpanRepresentation
 import com.philkes.notallyx.data.model.Type
 import com.philkes.notallyx.data.model.isNoteUrl
 import com.philkes.notallyx.utils.SUBFOLDER_AUDIOS
@@ -189,12 +190,26 @@ object NotePayload {
         return localIdOf(target)?.let { "$NOTE_URL$it/$type" } ?: url
     }
 
-    fun hasUnresolvedLinks(note: BaseNote) =
-        note.spans.any { span ->
-            span.link &&
-                span.linkData.isNoteUrl() &&
-                HEX_ID.matches(span.linkData!!.substringAfter(NOTE_URL).substringBefore("/"))
-        }
+    fun hasUnresolvedLinks(note: BaseNote) = note.spans.any(::isUnresolvedLink)
+
+    private fun isUnresolvedLink(span: SpanRepresentation) =
+        span.link &&
+            span.linkData.isNoteUrl() &&
+            HEX_ID.matches(span.linkData!!.substringAfter(NOTE_URL).substringBefore("/"))
+
+    /**
+     * Rewrites only the links to record ids that are known here now. The other links stay: a link
+     * to a local note that has no record id yet must not become `-1`.
+     */
+    fun resolveLinks(note: BaseNote, localIdOf: (String) -> Long?): BaseNote =
+        note.copy(
+            spans =
+                note.spans.map { span ->
+                    if (isUnresolvedLink(span)) {
+                        span.copy(linkData = toLocalUrl(span.linkData!!, localIdOf))
+                    } else span
+                }
+        )
 
     private fun shortHash(value: String) = SyncCrypto.sha256(value.toByteArray()).copyOf(8).toHex()
 
@@ -211,7 +226,8 @@ object NotePayload {
         return out
     }
 
-    class Merge(val merged: JSONObject, val contentConflict: Boolean)
+    /** [remoteContent]: the content fields of [merged] come from the remote version. */
+    class Merge(val merged: JSONObject, val contentConflict: Boolean, val remoteContent: Boolean)
 
     /**
      * 3-way merge of [local] and [remote] against [base] (field hashes of the last synced version).
@@ -223,10 +239,14 @@ object NotePayload {
         val rh = fieldHashes(remote)
         val merged = JSONObject(local.toString())
         var conflict = false
+        var remoteContent = false
         val baseContent = base?.optString("content")
         if (lh.optString("content") != rh.optString("content")) {
             when (baseContent) {
-                lh.optString("content") -> CONTENT.forEach { merged.put(it, remote.opt(it)) }
+                lh.optString("content") -> {
+                    CONTENT.forEach { merged.put(it, remote.opt(it)) }
+                    remoteContent = true
+                }
                 rh.optString("content") -> Unit
                 else -> conflict = true
             }
@@ -264,7 +284,7 @@ object NotePayload {
                     )
             }
         }
-        return Merge(merged, conflict)
+        return Merge(merged, conflict, remoteContent)
     }
 
     private fun union(a: JSONArray?, b: JSONArray?, keyOf: (Any) -> String): JSONArray {

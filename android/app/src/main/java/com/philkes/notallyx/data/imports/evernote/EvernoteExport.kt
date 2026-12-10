@@ -14,9 +14,10 @@ import org.simpleframework.xml.stream.OutputNode
 data class EvernoteExport
 @JvmOverloads
 constructor(
+    // Null if missing: the XML reader passes null for a missing value.
     @field:Attribute(name = "export-date", required = false)
     @param:Attribute(name = "export-date", required = false)
-    val exportDate: String = "",
+    val exportDate: String? = null,
     //    @field:Attribute(name = "application", required = false)
     //    @param:Attribute(name = "application", required = false)
     //    val application: String = "",
@@ -33,8 +34,13 @@ data class EvernoteNote
 @JvmOverloads
 constructor(
     @field:Element(name = "title") @param:Element(name = "title") val title: String = "",
-    @field:Element(name = "created") @param:Element(name = "created") val created: String = "",
-    @field:Element(name = "updated") @param:Element(name = "updated") val updated: String = "",
+    // Optional in the ENEX format, null if missing.
+    @field:Element(name = "created", required = false)
+    @param:Element(name = "created", required = false)
+    val created: String? = null,
+    @field:Element(name = "updated", required = false)
+    @param:Element(name = "updated", required = false)
+    val updated: String? = null,
     @field:ElementList(name = "tag", inline = true, required = false, empty = false)
     @param:ElementList(name = "tag", inline = true, required = false, empty = false)
     var tag: List<EvernoteTag> = listOf(),

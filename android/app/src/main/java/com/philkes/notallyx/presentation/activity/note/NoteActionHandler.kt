@@ -66,8 +66,6 @@ class NoteActionHandler(
     lateinit var pickNoteNewActivityResultLauncher: ActivityResultLauncher<Intent>
     lateinit var pickNoteUpdateActivityResultLauncher: ActivityResultLauncher<Intent>
 
-    lateinit var selectedSpan: URLSpan
-
     fun setupActivityResultLaunchers() {
         recordAudioActivityResultLauncher =
             activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -202,7 +200,13 @@ class NoteActionHandler(
         pickNoteUpdateActivityResultLauncher =
             activity.registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
                 result ->
-                if (result.resultCode == RESULT_OK) {
+                val selectedSpan = notallyModel.selectedLinkSpan
+                // Null after Android ended the app; not in the text if the text changed meanwhile.
+                if (
+                    result.resultCode == RESULT_OK &&
+                        selectedSpan != null &&
+                        activity.binding.EnterBody.getSpanRange(selectedSpan).first != -1
+                ) {
                     try {
                         val (title, url, emptyTitle) =
                             requireNotNull(
@@ -477,7 +481,7 @@ class NoteActionHandler(
     }
 
     fun updateNoteLink(span: URLSpan) {
-        selectedSpan = span
+        notallyModel.selectedLinkSpan = span
         linkNote(pickNoteUpdateActivityResultLauncher)
     }
 

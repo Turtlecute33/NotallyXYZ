@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.philkes.notallyx.data.NotallyDatabase
+import com.philkes.notallyx.data.dao.BaseNoteDao
 import com.philkes.notallyx.data.model.BaseNote
 import com.philkes.notallyx.data.model.FileAttachment
 import com.philkes.notallyx.data.model.Folder
@@ -21,6 +22,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URL
 import java.nio.file.Files
+import kotlin.math.abs
 import kotlin.random.Random
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -31,7 +33,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TestName
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -52,6 +56,8 @@ class SyncEngineTest {
     private lateinit var keys: SyncCrypto.Keys
     private val devices = ArrayList<Device>()
     private val proxies = ArrayList<HttpServer>()
+
+    @get:Rule val testName = TestName()
 
     inner class Device(val open: MutableSet<Long> = HashSet(), serverUrl: String = url) {
         val db: NotallyDatabase =
@@ -176,6 +182,9 @@ class SyncEngineTest {
                     environment()["LISTEN_ADDR"] = "127.0.0.1:$port"
                     environment()["SIGNUP_TOKEN"] = INVITE
                     environment()["MAX_BLOB_MB"] = "5"
+                    if (testName.methodName == FULL_SERVER_TEST) {
+                        environment()["MAX_ACCOUNT_MB"] = "1"
+                    }
                 }
                 .redirectErrorStream(true)
                 .redirectOutput(File(dataDir, "server.log"))
@@ -554,6 +563,8 @@ class SyncEngineTest {
         runBlocking { a.labels.delete("Work") }
         a.sync()
         b.sync()
+        // b made the label again after it knew only of a deletion: it still deletes it.
+        assertEquals(null, SyncStore(b.db).getLabel("Work"))
         runBlocking { a.labels.insert(Label("Work", 5)) }
         a.sync()
         b.sync()
@@ -581,6 +592,217 @@ class SyncEngineTest {
         assertEquals("x", json.getString("later"))
     }
 
+    private fun link(target: Long) =
+        SpanRepresentation(0, 3, link = true, linkData = target.createNoteUrl(Type.NOTE))
+
+    @Test
+    fun firstSyncKeepsLinksToNotesThatAreLinkedLater() {
+        val a = device()
+        val target = a.insert(note("Target", "first"))
+        a.insert(note("Linker", "see this", spans = listOf(link(target))))
+        // Change the target again so that it arrives after the note that links to it.
+        runBlocking { a.dao.insert(a.note("Target").copy(body = "second")) }
+        a.sync()
+        // The same notes on c, e.g. from the same backup.
+        val c = device()
+        val cTarget = c.insert(note("Target", "second"))
+        c.insert(note("Linker", "see this", spans = listOf(link(cTarget))))
+        c.sync()
+        assertEquals(listOf("Linker", "Target"), c.notes().map { it.title })
+        assertEquals(cTarget.createNoteUrl(Type.NOTE), c.note("Linker").spans.single().linkData)
+        a.sync()
+        val aTarget = a.note("Target").id
+        assertEquals(aTarget.createNoteUrl(Type.NOTE), a.note("Linker").spans.single().linkData)
+    }
+
+    @Test
+    fun aMergeKeepsALinkToANewLocalNote() {
+        val a = device()
+        a.insert(note("Note", "see this"))
+        a.sync()
+        val b = device()
+        b.sync()
+        runBlocking { a.dao.updateColor(longArrayOf(a.note("Note").id), "#FAAFA9") }
+        a.sync()
+        // A new note on b, and a link to it, before the next sync.
+        val target = b.insert(note("Target", "new"))
+        runBlocking { b.dao.insert(b.note("Note").copy(spans = listOf(link(target)))) }
+        b.sync()
+        assertEquals("#FAAFA9", b.note("Note").color)
+        assertEquals(target.createNoteUrl(Type.NOTE), b.note("Note").spans.single().linkData)
+        a.sync()
+        val aTarget = a.note("Target").id
+        assertEquals(aTarget.createNoteUrl(Type.NOTE), a.note("Note").spans.single().linkData)
+    }
+
+    @Test
+    fun aRemoteDeletionWinsOverADeviceLocalChange() {
+        val a = device()
+        a.insert(note("Note", "x"))
+        a.sync()
+        val b = device()
+        b.sync()
+        // The status bar pin is device-local state, not an edit that keeps the note.
+        b.dao.updatePinnedToStatus(b.note("Note").id, true)
+        runBlocking { a.dao.delete(a.note("Note").id) }
+        a.sync()
+        b.sync()
+        assertEquals(0, b.notes().size)
+        assertEquals(0, SyncStore(b.db).outboxSize())
+    }
+
+    @Test
+    fun attachmentsWithLongNamesAreTransferred() {
+        val a = device()
+        val name = "a".repeat(250) + ".jpg"
+        val bytes = Random.nextBytes(1000)
+        val file = File(app.getCurrentImagesDirectory(), name)
+        file.writeBytes(bytes)
+        a.insert(note("Photo", images = listOf(FileAttachment(name, "me.jpg", "image/jpeg"))))
+        a.sync()
+        file.delete()
+        val b = device()
+        b.sync()
+        assertArrayEquals(bytes, file.readBytes())
+    }
+
+    @Test
+    fun dataThatIsNotBase64DoesNotStopThePull() {
+        val a = device()
+        a.insert(note("Note", "x"))
+        a.sync()
+        val b = device(proxy { page -> page.forEachChange { it.put("data", "not base64!") } })
+        b.sync()
+        assertEquals(0, b.notes().size)
+    }
+
+    @Test
+    fun anAttachmentOverTheServerLimitDoesNotStopTheSync() {
+        val a = device()
+        val dir = app.getCurrentImagesDirectory()
+        File(dir, "big.jpg").writeBytes(Random.nextBytes(6 shl 20)) // MAX_BLOB_MB is 5
+        File(dir, "small.jpg").writeBytes(Random.nextBytes(1000))
+        a.insert(note("Big", images = listOf(FileAttachment("big.jpg", "b.jpg", "image/jpeg"))))
+        a.insert(note("Small", images = listOf(FileAttachment("small.jpg", "s.jpg", "image/jpeg"))))
+        a.sync()
+        val api = SyncApi(url, keys.bearer)
+        val ids = listOf("big.jpg", "small.jpg").map { SyncCrypto.blobId(keys.idKey, it) }
+        assertEquals(setOf(ids[0]), api.missingBlobs(ids))
+        val b = device()
+        b.sync()
+        assertEquals(listOf("Big", "Small"), b.notes().map { it.title })
+    }
+
+    /** Runs with a server whose accounts hold 1 MiB. */
+    @Test
+    fun aFullServerStillTakesTheOtherChanges() {
+        val a = device()
+        a.insert(note("Old", "x"))
+        a.sync()
+        val b = device()
+        b.sync()
+        // An attachment that does not fit, and a deletion that frees space.
+        File(app.getCurrentImagesDirectory(), "large.jpg").writeBytes(Random.nextBytes(2 shl 20))
+        a.insert(note("Photo", images = listOf(FileAttachment("large.jpg", "l.jpg", "image/jpeg"))))
+        runBlocking { a.dao.delete(a.note("Old").id) }
+        val error = runCatching { runBlocking { a.engine.run() } }.exceptionOrNull()
+        assertEquals(507, (error as SyncApi.HttpException).code)
+        b.sync()
+        assertEquals(0, b.notes().size)
+        // The note waits until its attachment fits.
+        assertEquals(1, SyncStore(a.db).outboxSize())
+    }
+
+    @Test
+    fun blobCleanupUsesTheServerClockAndWaitsForLocalChanges() {
+        val serverTime = SyncApi(url, keys.bearer).listBlobs().serverTime
+        assertTrue(serverTime != null && abs(serverTime - System.currentTimeMillis()) < 60_000)
+        val a = device()
+        a.insert(note("Note", "x"))
+        a.sync()
+        assertTrue(runBlocking { a.engine.collectGarbage() })
+        runBlocking { a.dao.insert(a.note("Note").copy(body = "y")) }
+        assertFalse(runBlocking { a.engine.collectGarbage() })
+    }
+
+    @Test
+    fun firstSyncAdoptsOnlyNotesWithTheSameContent() {
+        val a = device()
+        a.insert(note("Same", "body"))
+        val items = listOf(ListItem("one", false, false, 0, mutableListOf()))
+        a.insert(note("List", type = Type.LIST, items = items))
+        a.sync()
+        val c = device()
+        // Other spaces: another note (PROTOCOL.md, section 7).
+        c.insert(note("Same", "body "))
+        // Only the indent differs: the same list.
+        val indented = listOf(ListItem("one", false, true, 0, mutableListOf()))
+        c.insert(note("List", type = Type.LIST, items = indented))
+        c.sync()
+        assertEquals(listOf("List", "Same", "Same"), c.notes().map { it.title })
+    }
+
+    @Test
+    fun aPushMovesTheCursorOverItsOwnChangesOnly() {
+        val api = SyncApi(url, keys.bearer)
+        val a = device()
+        repeat(150) { a.insert(note("Note $it", "body")) } // two batches
+        a.sync()
+        val store = SyncStore(a.db)
+        assertEquals(api.changes(0, 1000).seq.toString(), store.getMeta(SyncEngine.META_CURSOR))
+        // Another device writes between the pull and the push of a.
+        val b = device()
+        b.sync()
+        runBlocking {
+            a.dao.insert(a.note("Note 0").copy(body = "edited"))
+            a.engine.pull()
+        }
+        b.insert(note("From b", "z"))
+        b.sync()
+        runBlocking { a.engine.push() }
+        a.sync()
+        assertEquals("z", a.note("From b").body)
+        assertEquals(api.changes(0, 1000).seq.toString(), store.getMeta(SyncEngine.META_CURSOR))
+        b.sync()
+        assertEquals("edited", b.note("Note 0").body)
+    }
+
+    @Test
+    fun aConflictCopyKeepsUnknownTopLevelFields() {
+        val api = SyncApi(url, keys.bearer)
+        val payload = """{"v":1,"type":"NOTE","title":"Future","body":"base","future":"x"}"""
+        api.push(listOf(sealed("note", SyncCrypto.newRecordId(), 0, JSONObject(payload))))
+        val a = device()
+        a.sync()
+        val b = device()
+        b.sync()
+        runBlocking {
+            a.dao.insert(a.note("Future").copy(body = "from a"))
+            b.dao.insert(b.note("Future").copy(body = "from b"))
+        }
+        a.sync()
+        b.sync()
+        val copy = serverJson(api, b.remoteId("Future (conflict)"))
+        assertEquals("from a", copy.getString("body"))
+        assertEquals("x", copy.getString("future"))
+    }
+
+    @Test
+    fun aLongBodyIsNotCutInsideASurrogatePair() {
+        val api = SyncApi(url, keys.bearer)
+        val max = BaseNoteDao.MAX_BODY_CHAR_LENGTH
+        val json =
+            JSONObject()
+                .put("v", 1)
+                .put("type", "NOTE")
+                .put("title", "Long")
+                .put("body", "a".repeat(max - 1) + "😀b")
+        api.push(listOf(sealed("note", SyncCrypto.newRecordId(), 0, json)))
+        val b = device()
+        b.sync()
+        assertEquals("a".repeat(max - 1), b.note("Long").body)
+    }
+
     @Test
     fun explicitNullsMeanMissing() {
         val json =
@@ -599,5 +821,6 @@ class SyncEngineTest {
 
     companion object {
         private const val INVITE = "android-test-invite-0123456789"
+        private const val FULL_SERVER_TEST = "aFullServerStillTakesTheOtherChanges"
     }
 }

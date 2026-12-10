@@ -10,6 +10,7 @@ import com.philkes.notallyx.R
 import com.philkes.notallyx.data.NotallyDatabase
 import com.philkes.notallyx.data.NotallyDatabase.Companion.DATABASE_NAME
 import com.philkes.notallyx.data.ShadowContextImplMedia
+import com.philkes.notallyx.data.model.Audio
 import com.philkes.notallyx.data.model.BaseNote
 import com.philkes.notallyx.data.model.FileAttachment
 import com.philkes.notallyx.data.model.Type
@@ -18,6 +19,7 @@ import com.philkes.notallyx.presentation.viewmodel.preference.Constants.PASSWORD
 import com.philkes.notallyx.presentation.viewmodel.preference.NotallyXPreferences
 import com.philkes.notallyx.presentation.viewmodel.preference.PeriodicBackup
 import com.philkes.notallyx.test.FakeAndroidKeyStore
+import com.philkes.notallyx.utils.SUBFOLDER_AUDIOS
 import com.philkes.notallyx.utils.SUBFOLDER_BACKUPS
 import com.philkes.notallyx.utils.SUBFOLDER_IMAGES
 import com.philkes.notallyx.utils.backup.ON_SAVE_BACKUP_FILE
@@ -25,7 +27,9 @@ import com.philkes.notallyx.utils.backup.autoBackupOnSave
 import com.philkes.notallyx.utils.backup.autoBackupOnSaveFileExists
 import com.philkes.notallyx.utils.backup.createBackup
 import com.philkes.notallyx.utils.backup.deleteModifiedNoteBackup
+import com.philkes.notallyx.utils.backup.exportAsZip
 import com.philkes.notallyx.utils.backup.modifiedNoteBackupExists
+import com.philkes.notallyx.utils.getCurrentAudioDirectory
 import com.philkes.notallyx.utils.getCurrentImagesDirectory
 import com.philkes.notallyx.utils.getDocumentFolder
 import com.philkes.notallyx.utils.getExternalBackupsDirectory
@@ -132,6 +136,12 @@ class NotallyXPreferencesBackupsTest {
                 NotallyDatabase.getFreshDatabase(application, false, BiometricLock.DISABLED)
             val noteDao = database.getBaseNoteDao()
             noteDao.insert(createSampleNote(title = "Test Note", body = "Test Body"))
+            // The test database is in memory: give the backup a database file to copy. Without
+            // it the backup fails, and a failed backup leaves no ZIP.
+            NotallyDatabase.getCurrentDatabaseFile(application).apply {
+                parentFile?.mkdirs()
+                writeText("database")
+            }
 
             val backupResult = application.createBackup()
             assertThat(backupResult).isNotNull
@@ -197,6 +207,55 @@ class NotallyXPreferencesBackupsTest {
             val backup = File(application.getExternalBackupsDirectory(), "$ON_SAVE_BACKUP_FILE.zip")
             assertThat(ZipFile(backup).getFileHeader("$SUBFOLDER_IMAGES/${image.localName}"))
                 .isNotNull
+        }
+    }
+
+    @Test
+    fun createBackup_failedBackupLeavesNoZip() {
+        runBlocking {
+            NotallyDatabase.getFreshDatabase(application, false, BiometricLock.DISABLED)
+            // The test database is in memory and has no file: the copy of it fails.
+            NotallyDatabase.getCurrentDatabaseFile(application).delete()
+            val backupsFolder = application.getExternalBackupsDirectory()
+            backupsFolder.listFiles()?.forEach { it.delete() }
+
+            application.createBackup()
+
+            // An empty ZIP would count as the newest backup and push out a good one.
+            assertThat(backupsFolder.listFiles()?.filter { it.name.endsWith(".zip") }.orEmpty())
+                .isEmpty()
+        }
+    }
+
+    @Test
+    fun exportAsZip_emptyPasswordWritesBackupAndCountsRecordings() {
+        runBlocking {
+            val noteDao =
+                NotallyDatabase.getFreshDatabase(application, false, BiometricLock.DISABLED)
+                    .getBaseNoteDao()
+            val audio = Audio("recording-7d1e.m4a", 1000L, 0L)
+            File(application.getCurrentAudioDirectory(), audio.name).writeBytes(ByteArray(10))
+            noteDao.insert(
+                createSampleNote(title = "Audio", body = "").copy(audios = listOf(audio))
+            )
+            noteDao.insert(createSampleNote(title = "A", body = "Body"))
+            noteDao.insert(createSampleNote(title = "B", body = "Body"))
+            // The test database is in memory: give the backup a database file to copy.
+            NotallyDatabase.getCurrentDatabaseFile(application).apply {
+                parentFile?.mkdirs()
+                writeText("database")
+            }
+            val target = File(application.cacheDir, "export.zip")
+
+            // An empty password is no password: zip4j cannot encrypt with it.
+            val (notes, attachments) = application.exportAsZip(target.toUri(), password = "")
+
+            assertThat(notes).isEqualTo(3)
+            // One recording, not one per note.
+            assertThat(attachments).isEqualTo(1)
+            assertThat(ZipFile(target).isEncrypted).isFalse()
+            assertThat(ZipFile(target).getFileHeader("$SUBFOLDER_AUDIOS/${audio.name}")).isNotNull
+            target.delete()
         }
     }
 

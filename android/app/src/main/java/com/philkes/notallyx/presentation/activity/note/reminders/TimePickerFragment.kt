@@ -34,10 +34,12 @@ class TimePickerFragment(private val calendar: Calendar, private val listener: T
         }
         timePicker.addOnCancelListener { dismiss() }
 
-        timePicker.show(parentFragmentManager, "TimePicker")
+        timePicker.show(parentFragmentManager, TIME_PICKER_TAG)
         dismiss()
     }
 }
+
+internal const val TIME_PICKER_TAG = "TimePicker"
 
 interface TimePickerListener {
     fun onTimeSet(view: android.widget.TimePicker?, hourOfDay: Int, minute: Int)

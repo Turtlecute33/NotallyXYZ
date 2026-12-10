@@ -181,6 +181,9 @@ class NotesFragmentViewModel(app: Application, preferences: NotallyXPreferences)
                         else app.getString(R.string.copy),
                     timestamp = now,
                     modifiedTimestamp = now,
+                    // One notification for one event, as for a conflict copy.
+                    reminders = emptyList(),
+                    isPinnedToStatus = false,
                 )
         }
         return withContext(Dispatchers.IO) { dao.insert(copies) }

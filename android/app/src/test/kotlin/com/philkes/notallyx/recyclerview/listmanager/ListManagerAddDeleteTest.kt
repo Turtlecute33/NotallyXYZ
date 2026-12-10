@@ -3,6 +3,7 @@ package com.philkes.notallyx.recyclerview.listmanager
 import com.philkes.notallyx.data.model.ListItem
 import com.philkes.notallyx.presentation.view.note.listitem.ListState
 import com.philkes.notallyx.presentation.view.note.listitem.cloneList
+import com.philkes.notallyx.presentation.view.note.listitem.init
 import com.philkes.notallyx.presentation.view.note.listitem.printList
 import com.philkes.notallyx.presentation.viewmodel.preference.ListItemSort
 import com.philkes.notallyx.test.assertOrder
@@ -223,4 +224,13 @@ class ListManagerAddDeleteTest : ListManagerTestBase() {
     }
 
     // endregion
+
+    @Test
+    fun `init gives an order to items when more than one has none`() {
+        val items =
+            listOf(createListItem("A"), createListItem("B"), createListItem("C", order = 0)).init()
+
+        items.assertOrder("A", "B", "C")
+        assertTrue(items.all { it.order != null })
+    }
 }

@@ -1,6 +1,7 @@
 package com.philkes.notallyx.sync
 
 import android.content.ContextWrapper
+import android.content.Intent
 import android.util.Log
 import androidx.room.withTransaction
 import com.philkes.notallyx.data.NotallyDatabase
@@ -8,10 +9,11 @@ import com.philkes.notallyx.data.dao.BaseNoteDao
 import com.philkes.notallyx.data.dao.BaseNoteDao.Companion.MAX_BODY_CHAR_LENGTH
 import com.philkes.notallyx.data.model.BaseNote
 import com.philkes.notallyx.data.model.Converters
+import com.philkes.notallyx.data.model.Folder
 import com.philkes.notallyx.data.model.Label
 import com.philkes.notallyx.data.model.Type
 import com.philkes.notallyx.data.model.hasUpcomingNotification
-import com.philkes.notallyx.data.model.toText
+import com.philkes.notallyx.presentation.activity.note.reminders.ReminderReceiver
 import com.philkes.notallyx.presentation.widget.WidgetProvider
 import com.philkes.notallyx.sync.SyncStore.Companion.KIND_LABEL
 import com.philkes.notallyx.sync.SyncStore.Companion.KIND_NOTE
@@ -25,6 +27,7 @@ import com.philkes.notallyx.utils.getCurrentImagesDirectory
 import com.philkes.notallyx.utils.pinAndScheduleReminders
 import com.philkes.notallyx.utils.resolveAttachmentFile
 import java.io.File
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** One sync run: pull, merge, push. See PROTOCOL.md, section 7. */
@@ -39,8 +42,15 @@ class SyncEngine(
     private val dao = database.getBaseNoteDao()
     private val labelDao = database.getLabelDao()
 
-    /** Unlinked local notes by title, read once per pull for [findSameNote]. */
-    private var unlinkedByTitle: Map<String, List<Long>>? = null
+    /** Unlinked local notes by [identity], read once per pull for [findSameNote]. */
+    private var unlinkedByIdentity: Map<String, List<Long>>? = null
+
+    /**
+     * True if the last run left a note in the outbox because it is larger than the server takes
+     * ([MAX_RECORD_BYTES]).
+     */
+    var tooLarge = false
+        private set
 
     /**
      * A remote change whose data opened. [json] is null for an authentic deletion. [attachments]
@@ -52,17 +62,21 @@ class SyncEngine(
         val attachments: List<Pair<String, String>> = emptyList(),
     )
 
+    /** [attachments] of a note go to the server before the note. */
     private class Pending(
         val entry: SyncStore.OutboxEntry,
         val change: SyncApi.OutChange,
         val record: SyncStore.Record,
         val hash: String?,
+        val attachments: List<Pair<String, String>> = emptyList(),
     )
 
     /** Side effects that must run after the database transaction. */
     private inner class Effects {
         val cancel = ArrayList<BaseNote>()
         val schedule = ArrayList<BaseNote>()
+        /** Notes whose shown notifications get the new text. Their alarms stay. */
+        val refresh = HashSet<Long>()
         val widgets = HashSet<Long>()
         val removedAttachments = ArrayList<Pair<String, String>>()
 
@@ -71,8 +85,13 @@ class SyncEngine(
         }
 
         fun updated(old: BaseNote, new: BaseNote) {
-            cancel.add(old)
-            schedule.add(new)
+            if (old.reminders == new.reminders && old.folder == new.folder) {
+                // A reminder that is shown stays shown, as after a change in the editor.
+                if (new.folder == Folder.NOTES) refresh.add(new.id)
+            } else {
+                cancel.add(old)
+                schedule.add(new)
+            }
             widgets.add(old.id)
             removedAttachments.addAll(
                 NotePayload.attachments(old) - NotePayload.attachments(new).toSet()
@@ -87,11 +106,23 @@ class SyncEngine(
 
         suspend fun run() {
             cancel.forEach { app.cancelPinAndReminders(it.id, it.reminders) }
+            // As after a local move: reminders and the status bar pin work only in NOTES.
             app.pinAndScheduleReminders(
-                schedule.map { note ->
-                    note.copy(reminders = note.reminders.filter { it.hasUpcomingNotification() })
-                }
+                schedule
+                    .filter { it.folder == Folder.NOTES }
+                    .map { note ->
+                        note.copy(
+                            reminders = note.reminders.filter { it.hasUpcomingNotification() }
+                        )
+                    }
             )
+            refresh.forEach { id ->
+                app.sendBroadcast(
+                    Intent(app, ReminderReceiver::class.java)
+                        .setAction(ReminderReceiver.ACTION_UPDATE_NOTIFICATIONS)
+                        .putExtra(ReminderReceiver.EXTRA_NOTE_ID, id)
+                )
+            }
             if (widgets.isNotEmpty()) WidgetProvider.sendBroadcast(app, widgets.toLongArray())
             if (removedAttachments.isNotEmpty()) {
                 val referenced = referencedAttachments()
@@ -105,6 +136,7 @@ class SyncEngine(
     /** @return true if the server and this device have the same state afterwards. */
     suspend fun run(): Boolean {
         deleteTempFiles()
+        tooLarge = false
         repeat(3) {
             pull()
             if (!push()) return true
@@ -115,7 +147,7 @@ class SyncEngine(
     // ---- Pull ----
 
     suspend fun pull() {
-        unlinkedByTitle = null
+        unlinkedByIdentity = null
         applyDeferred()
         var cursor = store.getMeta(META_CURSOR)?.toLongOrNull() ?: 0L
         var appliedNotes = false
@@ -125,6 +157,9 @@ class SyncEngine(
             val rejected = ArrayList<SyncApi.RemoteChange>()
             val unreadable = ArrayList<SyncApi.RemoteChange>()
             for (change in page.changes) {
+                // A version that this device knows, e.g. the echo of its own push: not opened.
+                val known = store.recordByRemote(change.kind, change.id)
+                if (known != null && change.seq <= known.seq) continue
                 val plain = open(change)
                 val item = plain?.let { read(change, it) }
                 when {
@@ -306,16 +341,17 @@ class SyncEngine(
         if (json == null) {
             when {
                 record == null -> Unit
-                local == null -> {
+                // A local edit wins over a remote deletion: push writes the note again. A change
+                // of device-local state only, or an edit that was undone, is no edit.
+                local != null && dirty && hash(canonical(local)) != record.hash ->
+                    store.putRecord(record.copy(seq = item.change.seq))
+                else -> {
+                    if (local != null) {
+                        dao.delete(local.id)
+                        effects.deleted(local)
+                    }
                     store.deleteRecord(KIND_NOTE, id)
                     localId?.let { store.clearOutbox(KIND_NOTE, it.toString()) }
-                }
-                // A local edit wins over a remote deletion: push writes the note again.
-                dirty -> store.putRecord(record.copy(seq = item.change.seq))
-                else -> {
-                    dao.delete(local.id)
-                    store.deleteRecord(KIND_NOTE, id)
-                    effects.deleted(local)
                 }
             }
             return
@@ -332,8 +368,8 @@ class SyncEngine(
                     // A base with only the remote content gives exactly this, without a conflict.
                     val content = NotePayload.fieldHashes(remoteJson).getString("content")
                     val base = JSONObject().put("content", content)
-                    val merged = NotePayload.merge(base, canonical(adopt), remoteJson).merged
-                    val note = fitting(NotePayload.decode(merged, adopt, ::localIdOf))
+                    val note =
+                        decodeMerge(NotePayload.merge(base, canonical(adopt), remoteJson), adopt)
                     dao.insert(note)
                     effects.updated(adopt, note)
                     // Pushed with the remote seq as base if it differs from the remote version.
@@ -367,7 +403,7 @@ class SyncEngine(
 
         val base = record.fields?.let { JSONObject(it) }
         val merge = NotePayload.merge(base, canonical(local), remoteJson)
-        val merged = fitting(NotePayload.decode(merge.merged, local, ::localIdOf))
+        val merged = decodeMerge(merge, local)
         if (differs(merged, local)) {
             dao.insert(merged)
             effects.updated(local, merged)
@@ -382,6 +418,14 @@ class SyncEngine(
                     isPinnedToStatus = false,
                 )
             val copyId = dao.insert(copy)
+            // A new record, with the top-level keys of the remote version that this app does
+            // not know (PROTOCOL.md, section 5).
+            val copyRemoteId = SyncCrypto.newRecordId()
+            store.putRecord(
+                SyncStore.Record(KIND_NOTE, copyRemoteId, copyId.toString(), 0, null, null)
+            )
+            store.setUnknownFields(copyRemoteId, unknown)
+            linked.add(copyId)
             store.enqueue(KIND_NOTE, copyId.toString())
             effects.inserted(copy.copy(id = copyId))
         }
@@ -392,12 +436,25 @@ class SyncEngine(
     private fun differs(a: BaseNote, b: BaseNote) =
         a != b || a.modifiedTimestamp != b.modifiedTimestamp
 
+    /**
+     * The result of a merge with [local]. If the local content stays, so do its spans: in the
+     * payload, a link to a local note that has no record id yet is `note://-1`.
+     */
+    private fun decodeMerge(merge: NotePayload.Merge, local: BaseNote): BaseNote {
+        val note = NotePayload.decode(merge.merged, local, ::localIdOf)
+        return fitting(if (merge.remoteContent) note else note.copy(spans = local.spans))
+    }
+
     /** Same limit as [BaseNoteDao.insertSafe]; larger rows cannot be read back on Android. */
     private fun fitting(note: BaseNote): BaseNote {
         if (note.body.length <= MAX_BODY_CHAR_LENGTH) return note
+        // Not between the two halves of a surrogate pair.
+        val end =
+            if (note.body[MAX_BODY_CHAR_LENGTH - 1].isHighSurrogate()) MAX_BODY_CHAR_LENGTH - 1
+            else MAX_BODY_CHAR_LENGTH
         return note.copy(
-            body = note.body.take(MAX_BODY_CHAR_LENGTH),
-            spans = note.spans.filter { it.isInsideBounds() },
+            body = note.body.take(end),
+            spans = note.spans.filter { it.start < end && it.end <= end },
         )
     }
 
@@ -427,25 +484,44 @@ class SyncEngine(
      * the editor is not used: the next save of the editor would overwrite the merged one.
      */
     private fun findSameNote(remote: BaseNote, linked: Set<Long>): BaseNote? {
-        val byTitle =
-            unlinkedByTitle ?: store.unlinkedNoteIdsByTitle(linked).also { unlinkedByTitle = it }
-        return byTitle[remote.title]
+        val index = unlinkedByIdentity ?: unlinkedIndex(linked).also { unlinkedByIdentity = it }
+        val identity = identity(remote)
+        return index[identity]
             .orEmpty()
             .asSequence()
             .filter { it !in linked && it !in openNotes }
             .mapNotNull { dao.get(it) }
-            .firstOrNull {
-                it.type == remote.type &&
-                    it.title == remote.title &&
-                    contentOf(it) == contentOf(remote) &&
-                    NotePayload.attachments(it).toSet() == NotePayload.attachments(remote).toSet()
-            }
+            .firstOrNull { identity(it) == identity }
     }
 
-    private fun contentOf(note: BaseNote) =
-        (if (note.type == Type.NOTE) note.body else note.items.toText())
-            .replace("\r\n", "\n")
-            .trim()
+    /** The unlinked local notes by [identity]. Reads each note once, not once per remote note. */
+    private fun unlinkedIndex(linked: Set<Long>): Map<String, List<Long>> {
+        val out = HashMap<String, MutableList<Long>>()
+        store.unlinkedNoteIds(linked).forEach { id ->
+            dao.get(id)?.let { out.getOrPut(identity(it)) { ArrayList() }.add(id) }
+        }
+        return out
+    }
+
+    /**
+     * A hash of what is equal in the same note on two devices (PROTOCOL.md, section 7): type,
+     * title, the content (note: body; list: body and checked of each item, in order) and the sets
+     * of attachment names.
+     */
+    private fun identity(note: BaseNote): String {
+        val content =
+            if (note.type == Type.NOTE) JSONArray().put(note.body)
+            else JSONArray(note.items.map { JSONArray().put(it.body).put(it.checked) })
+        val json =
+            JSONArray()
+                .put(note.type.name)
+                .put(note.title)
+                .put(content)
+                .put(JSONArray(note.images.map { it.localName }.toSortedSet()))
+                .put(JSONArray(note.files.map { it.localName }.toSortedSet()))
+                .put(JSONArray(note.audios.map { it.name }.toSortedSet()))
+        return SyncCrypto.sha256(json.toString().toByteArray()).toHex()
+    }
 
     private suspend fun applyLabel(item: Incoming) {
         val id = item.change.id
@@ -494,7 +570,7 @@ class SyncEngine(
                 ids.forEach { id ->
                     val note = dao.get(id) ?: return@forEach
                     if (!NotePayload.hasUnresolvedLinks(note)) return@forEach
-                    val fixed = NotePayload.decode(canonical(note), note, ::localIdOf)
+                    val fixed = NotePayload.resolveLinks(note, ::localIdOf)
                     if (fixed != note) dao.insert(fixed)
                 }
             }
@@ -520,8 +596,9 @@ class SyncEngine(
             if (existing != null && existing.exists()) return@forEach
             val dir = directory(folder)
             val target = File(dir, name)
-            val temp = File(dir, TEMP_PREFIX + name)
             val id = SyncCrypto.blobId(keys.idKey, name)
+            // Named after the id: a name of 255 bytes plus the prefix is too long for a file.
+            val temp = File(dir, TEMP_PREFIX + id)
             try {
                 val found =
                     api.getBlob(id) { input ->
@@ -540,6 +617,8 @@ class SyncEngine(
                 Log.w(TAG, "Attachment does not open, skipped: ${e.javaClass.simpleName}")
             } catch (e: SyncApi.HttpException) {
                 Log.w(TAG, "Attachment download failed: HTTP ${e.code}")
+            } catch (e: SyncApi.TooLargeException) {
+                Log.w(TAG, "Attachment is larger than this app downloads, skipped")
             } finally {
                 temp.delete()
             }
@@ -573,17 +652,30 @@ class SyncEngine(
         }
     }
 
-    /** Uploads the attachments that are on this device and that the server does not have. */
-    private fun upload(attachments: Collection<Pair<String, String>>) {
-        val files = HashMap<String, File>()
-        attachments.forEach { (folder, name) ->
-            val file = app.resolveAttachmentFile(folder, name)
-            if (file != null && file.exists()) files[SyncCrypto.blobId(keys.idKey, name)] = file
+    /**
+     * Uploads the attachments that are on this device and that the server does not have.
+     *
+     * @return the attachments that the server did not take because its storage is full.
+     */
+    private fun upload(attachments: Collection<Pair<String, String>>): Set<Pair<String, String>> {
+        val files = HashMap<String, Pair<Pair<String, String>, File>>()
+        attachments.forEach { attachment ->
+            val file = app.resolveAttachmentFile(attachment.first, attachment.second)
+            if (file != null && file.exists()) {
+                files[SyncCrypto.blobId(keys.idKey, attachment.second)] = attachment to file
+            }
         }
-        if (files.isEmpty()) return
+        if (files.isEmpty()) return emptySet()
+        val full = HashSet<Pair<String, String>>()
         val missing = files.keys.chunked(1000).flatMap { api.missingBlobs(it) }
         missing.forEach { id ->
-            val file = files[id] ?: return@forEach // the server answered an id that was not asked
+            // Null: the server answered an id that was not asked.
+            val (attachment, file) = files[id] ?: return@forEach
+            // The others do not fit either.
+            if (full.isNotEmpty()) {
+                full.add(attachment)
+                return@forEach
+            }
             val length = file.length()
             try {
                 api.putBlob(id, SyncCrypto.sealedSize(length)) { out ->
@@ -598,10 +690,14 @@ class SyncEngine(
                     }
                 }
             } catch (e: SyncApi.HttpException) {
-                if (e.code != 413) throw e
-                Log.w(TAG, "Attachment is larger than the server allows, not synced")
+                when (e.code) {
+                    413 -> Log.w(TAG, "Attachment is larger than the server allows, not synced")
+                    507 -> full.add(attachment)
+                    else -> throw e
+                }
             }
         }
+        return full
     }
 
     private suspend fun referencedAttachments(): Set<Pair<String, String>> {
@@ -647,45 +743,88 @@ class SyncEngine(
                 }
         }
 
-        val pending = ArrayList<Pending>()
-        val notes = ArrayList<BaseNote>()
-        entries.forEach { entry ->
-            when (entry.kind) {
-                KIND_NOTE -> prepareNote(entry, notes)?.let { pending.add(it) }
-                KIND_LABEL -> prepareLabel(entry)?.let { pending.add(it) }
-                else -> store.removeOutbox(entry)
-            }
-        }
-        upload(notes.flatMap(NotePayload::attachments))
-
+        // Prepared and sent batch by batch, so that only one batch is in memory.
         var conflict = false
-        batches(pending).forEach { batch ->
-            val results = api.push(batch.map { it.change })
-            database.withTransaction {
-                results.forEach { result ->
-                    val item =
-                        batch.firstOrNull {
-                            it.change.id == result.id && it.change.kind == result.kind
-                        } ?: return@forEach
-                    if (result.conflict) {
-                        conflict = true
-                        return@forEach
+        var full = false
+        val batch = ArrayList<Pending>()
+        var size = 0
+        suspend fun send() {
+            if (batch.isEmpty()) return
+            // Attachments go first. A note whose attachment does not fit on the server waits;
+            // the other changes still go, e.g. deletions that free space.
+            val notUploaded = upload(batch.flatMap { it.attachments })
+            if (notUploaded.isNotEmpty()) full = true
+            val ready = batch.filter { item -> item.attachments.none { it in notUploaded } }
+            if (ready.isNotEmpty() && pushBatch(ready)) conflict = true
+            batch.clear()
+            size = 0
+        }
+        for (entry in entries) {
+            val item =
+                when (entry.kind) {
+                    KIND_NOTE -> prepareNote(entry)
+                    KIND_LABEL -> prepareLabel(entry)
+                    else -> {
+                        store.removeOutbox(entry)
+                        null
                     }
-                    if (item.change.deleted && item.record.kind == KIND_LABEL) {
-                        store.putRecord(item.record.copy(seq = result.seq, hash = null))
-                    } else if (item.change.deleted) {
-                        store.deleteRecord(item.record.kind, item.record.remoteId)
-                    } else {
-                        store.putRecord(item.record.copy(seq = result.seq, hash = item.hash))
-                    }
-                    store.removeOutbox(item.entry)
+                } ?: continue
+            val itemSize = item.change.data.size * 4 / 3 + 200
+            if (batch.isNotEmpty() && (batch.size >= 100 || size + itemSize > MAX_BATCH_BYTES)) {
+                send()
+            }
+            batch.add(item)
+            size += itemSize
+        }
+        send()
+        if (full) throw SyncApi.HttpException(507, "quota_exceeded")
+        return conflict
+    }
+
+    /** @return true if the server reported a conflict. */
+    private suspend fun pushBatch(batch: List<Pending>): Boolean {
+        val results = api.push(batch.map { it.change })
+        var conflict = false
+        database.withTransaction {
+            var written = 0
+            results.forEach { result ->
+                val item =
+                    batch.firstOrNull { it.change.id == result.id && it.change.kind == result.kind }
+                        ?: return@forEach
+                if (result.conflict) {
+                    conflict = true
+                    return@forEach
                 }
+                if (item.change.deleted && item.record.kind == KIND_LABEL) {
+                    store.putRecord(item.record.copy(seq = result.seq, hash = null))
+                } else if (item.change.deleted) {
+                    store.deleteRecord(item.record.kind, item.record.remoteId)
+                } else {
+                    store.putRecord(item.record.copy(seq = result.seq, hash = item.hash))
+                }
+                // This version is the newest on the server now, and this app can read it.
+                if (item.record.kind == KIND_NOTE) {
+                    store.setMeta(UNREADABLE + item.record.remoteId, null)
+                }
+                store.removeOutbox(item.entry)
+                written++
+            }
+            // The server wrote nothing else since the last pull: the next pull does not need to
+            // read this push back.
+            val cursor = store.getMeta(META_CURSOR)?.toLongOrNull() ?: 0L
+            val seqs = results.map { it.seq }.sorted()
+            if (
+                !conflict &&
+                    written == batch.size &&
+                    seqs == (cursor + 1..cursor + written).toList()
+            ) {
+                store.setMeta(META_CURSOR, (cursor + written).toString())
             }
         }
         return conflict
     }
 
-    private fun prepareNote(entry: SyncStore.OutboxEntry, notes: MutableList<BaseNote>): Pending? {
+    private fun prepareNote(entry: SyncStore.OutboxEntry): Pending? {
         val note = entry.localKey.toLongOrNull()?.let { dao.get(it) }
         val record = store.recordByLocal(KIND_NOTE, entry.localKey)
         if (record == null) {
@@ -716,19 +855,21 @@ class SyncEngine(
             store.removeOutbox(entry)
             return null
         }
-        notes.add(note)
-        val sealed =
-            SyncCrypto.seal(
-                keys.encKey,
-                SyncCrypto.ad(KIND_NOTE, record.remoteId),
-                json.toString().toByteArray(),
-            )
+        val plain = json.toString().toByteArray()
+        // The server refuses a whole request for one record over its limit: this note waits.
+        if (SyncCrypto.sealedSize(plain.size.toLong()) > MAX_RECORD_BYTES) {
+            Log.w(TAG, "Note is larger than the server allows, not synced")
+            tooLarge = true
+            return null
+        }
+        val sealed = SyncCrypto.seal(keys.encKey, SyncCrypto.ad(KIND_NOTE, record.remoteId), plain)
         val change = SyncApi.OutChange(KIND_NOTE, record.remoteId, record.seq, sealed)
         return Pending(
             entry,
             change,
             record.copy(fields = NotePayload.fieldHashes(json).toString()),
             hash,
+            NotePayload.attachments(note),
         )
     }
 
@@ -736,8 +877,9 @@ class SyncEngine(
         val value = entry.localKey
         val id = SyncCrypto.labelId(keys.idKey, value)
         val label = store.getLabel(value)
+        // A record that knows only a remote deletion has no local key yet: the label is this one.
         val record =
-            store.recordByRemote(KIND_LABEL, id)
+            store.recordByRemote(KIND_LABEL, id)?.copy(localKey = value)
                 ?: SyncStore.Record(KIND_LABEL, id, value, 0, null, null)
         if (label == null) {
             if (record.seq == 0L) {
@@ -776,26 +918,6 @@ class SyncEngine(
             NotePayload.tombstoneJson().toString().toByteArray(),
         )
 
-    private fun batches(pending: List<Pending>): List<List<Pending>> {
-        val out = ArrayList<List<Pending>>()
-        var current = ArrayList<Pending>()
-        var size = 0
-        pending.forEach { item ->
-            val itemSize = item.change.data.size * 4 / 3 + 200
-            if (
-                current.isNotEmpty() && (current.size >= 100 || size + itemSize > MAX_BATCH_BYTES)
-            ) {
-                out.add(current)
-                current = ArrayList()
-                size = 0
-            }
-            current.add(item)
-            size += itemSize
-        }
-        if (current.isNotEmpty()) out.add(current)
-        return out
-    }
-
     /**
      * Uploads the attachments of all notes that the server lost (PROTOCOL.md, section 6). A push
      * checks only the attachments of the notes that it sends. Only with an empty outbox.
@@ -804,7 +926,9 @@ class SyncEngine(
      */
     suspend fun uploadLostBlobs(): Boolean {
         if (store.outboxSize() > 0) return false
-        upload(referencedAttachments())
+        if (upload(referencedAttachments()).isNotEmpty()) {
+            throw SyncApi.HttpException(507, "quota_exceeded")
+        }
         return true
     }
 
@@ -813,17 +937,24 @@ class SyncEngine(
     /**
      * Deletes blobs that no note references and that are older than one day. Not while remote
      * versions wait (open notes, unreadable records): they can use blobs that no note uses here.
+     *
+     * @return false if it did not run.
      */
-    suspend fun collectGarbage() {
-        if (store.outboxSize() > 0) return
-        if (store.metaWithPrefix(DEFERRED).isNotEmpty()) return
-        if (store.metaWithPrefix(UNREADABLE).isNotEmpty()) return
+    suspend fun collectGarbage(): Boolean {
+        if (store.outboxSize() > 0) return false
+        if (store.metaWithPrefix(DEFERRED).isNotEmpty()) return false
+        if (store.metaWithPrefix(UNREADABLE).isNotEmpty()) return false
         val referenced =
             referencedAttachments().map { SyncCrypto.blobId(keys.idKey, it.second) }.toSet()
-        val dayAgo = System.currentTimeMillis() / 1000 - 24 * 3600
-        api.listBlobs()
+        val list = api.listBlobs()
+        // The server dates the blobs with its own clock: a wrong clock here must not make the
+        // new blobs of other devices look old.
+        val now = list.serverTime ?: System.currentTimeMillis()
+        val dayAgo = now / 1000 - 24 * 3600
+        list.blobs
             .filter { it.id !in referenced && it.created < dayAgo }
             .forEach { api.deleteBlob(it.id) }
+        return true
     }
 
     companion object {
@@ -834,6 +965,8 @@ class SyncEngine(
         private const val TEMP_PREFIX = ".sync-"
         private const val MAX_DOWNLOADS = 100
         private const val MAX_BATCH_BYTES = 8 shl 20
+        /** The largest sealed record that the server takes (PROTOCOL.md, section 6). */
+        private const val MAX_RECORD_BYTES = 8L shl 20
         const val CONFLICT_SUFFIX = " (conflict)"
 
         fun conflictTitle(title: String) =

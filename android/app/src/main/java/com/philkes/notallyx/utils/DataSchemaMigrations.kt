@@ -3,11 +3,12 @@ package com.philkes.notallyx.utils
 import android.app.Application
 import android.content.ContextWrapper
 import android.database.sqlite.SQLiteBlobTooBigException
+import androidx.room.withTransaction
 import com.philkes.notallyx.data.NotallyDatabase
 import com.philkes.notallyx.data.dao.BaseNoteDao.Companion.MAX_BODY_CHAR_LENGTH
 import com.philkes.notallyx.data.model.Type
 import com.philkes.notallyx.presentation.viewmodel.preference.NotallyXPreferences
-import com.philkes.notallyx.utils.NoteRepairUtils.truncateBodyAndFixSpans
+import com.philkes.notallyx.utils.NoteRepairUtils.splitOversizedRow
 import com.philkes.notallyx.utils.NoteSplitUtils.splitOversizedExistingNoteForMigration
 import com.philkes.notallyx.utils.security.isEncryptedDatabase
 import kotlinx.coroutines.Dispatchers
@@ -96,23 +97,19 @@ suspend fun Application.splitOversizedNotes() {
             try {
                 dao.get(id)
             } catch (e: SQLiteBlobTooBigException) {
-                // Repair the single offending row, then retry
                 log(
                     TAG,
-                    "Note (id: $id) threw exception (${e.javaClass.simpleName}) since body is too large or corrupted to load. Repairing...",
+                    "Note (id: $id) threw exception (${e.javaClass.simpleName}) since it is too large to load. Splitting it...",
                     e,
                 )
                 repaired += 1
                 try {
-                    truncateBodyAndFixSpans(dao, id)
-                    dao.get(id)
+                    splitOversizedRow(db, id)
                 } catch (e2: Exception) {
-                    log(TAG, "Note (id: $id) could not be repaired. Deleting...", e2)
-                    try {
-                        dao.delete(id)
-                    } catch (_: Exception) {}
-                    null
+                    // The note is never deleted: it stays as it is.
+                    log(TAG, "Note (id: $id) could not be split", e2)
                 }
+                null
             }
         if (original == null) return@forEach
         if (original.type != Type.NOTE) return@forEach
@@ -120,7 +117,8 @@ suspend fun Application.splitOversizedNotes() {
         if (bodyLen <= MAX_BODY_CHAR_LENGTH) return@forEach
 
         affected += 1
-        val created = splitOversizedExistingNoteForMigration(original, dao)
+        // In one transaction: a stop in between must not leave a part twice or a part too large.
+        val created = db.withTransaction { splitOversizedExistingNoteForMigration(original, dao) }
         log(
             TAG,
             "Note (id: ${original.id}) split into ${created+1} notes (was: $bodyLen characters).",

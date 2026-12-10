@@ -3,6 +3,7 @@ package com.philkes.notallyx.presentation.viewmodel.edit
 import android.app.Application
 import android.net.Uri
 import android.print.PdfPrintListener
+import android.text.style.URLSpan
 import android.view.View
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.viewModelScope
@@ -38,6 +39,18 @@ class EditActivityViewModel(app: Application, preferences: NotallyXPreferences) 
     private val commonDao: CommonDao by lazy { database.value!!.getCommonDao() }
 
     var selectedExportMimeType: ExportMimeType = ExportMimeType.TXT
+
+    /**
+     * The note that the editor told the sync engine is open, 0 if none. Kept here, so that the note
+     * stays registered while the activity is made again after a rotation.
+     */
+    var syncRegisteredId = 0L
+
+    /**
+     * The link that the note picked in PickNoteActivity replaces. Kept here: after a rotation in
+     * the picker, the result goes to a new activity.
+     */
+    var selectedLinkSpan: URLSpan? = null
 
     val allLabels: StateFlow<List<Label>> by lazy {
         labelDao.getAll().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -117,6 +130,9 @@ class EditActivityViewModel(app: Application, preferences: NotallyXPreferences) 
                         else app.getString(R.string.copy),
                     timestamp = now,
                     modifiedTimestamp = now,
+                    // One notification for one event, as for a conflict copy.
+                    reminders = emptyList(),
+                    isPinnedToStatus = false,
                 )
         }
         return withContext(Dispatchers.IO) { baseNoteDao!!.insert(copies) }

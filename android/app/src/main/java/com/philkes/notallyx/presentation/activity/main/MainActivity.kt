@@ -185,7 +185,6 @@ class MainActivity : LockedActivity<ActivityMainBinding>() {
     private fun checkForMigrations(savedInstanceState: Bundle?) {
         // Run migrations first (blocking dialog), then proceed with initial navigation
         val proceed: () -> Unit = {
-            mainActivityViewModel.startObserving()
             val fragmentIdToLoad = intent.getIntExtra(EXTRA_FRAGMENT_TO_OPEN, -1)
             if (fragmentIdToLoad != -1) {
                 navController.navigate(fragmentIdToLoad, intent.extras)

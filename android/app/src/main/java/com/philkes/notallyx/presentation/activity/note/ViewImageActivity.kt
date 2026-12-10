@@ -25,7 +25,6 @@ import com.philkes.notallyx.databinding.ActivityViewImageBinding
 import com.philkes.notallyx.presentation.activity.LockedActivity
 import com.philkes.notallyx.presentation.activity.note.EditActivity.Companion.EXTRA_SELECTED_BASE_NOTE
 import com.philkes.notallyx.presentation.add
-import com.philkes.notallyx.presentation.collectIn
 import com.philkes.notallyx.presentation.setCancelButton
 import com.philkes.notallyx.presentation.view.note.image.ImageAdapter
 import com.philkes.notallyx.utils.SUBFOLDER_IMAGES
@@ -34,8 +33,9 @@ import com.philkes.notallyx.utils.getUriForFile
 import com.philkes.notallyx.utils.resolveAttachmentFile
 import com.philkes.notallyx.utils.wrapWithChooser
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -83,12 +83,11 @@ class ViewImageActivity : LockedActivity<ActivityViewImageBinding>() {
 
         val id = intent.getLongExtra(EXTRA_SELECTED_BASE_NOTE, 0)
 
-        NotallyDatabase.getDatabase(this.application).collectIn(this@ViewImageActivity) { database
-            ->
-            val json =
-                database?.let {
-                    withContext(Dispatchers.IO) { database.getBaseNoteDao().getImages(id) }
-                } ?: return@collectIn
+        // Only once: on each start a new adapter would show the first image again, and the toolbar
+        // would get its menu items again.
+        lifecycleScope.launch {
+            val database = NotallyDatabase.getDatabase(application).filterNotNull().first()
+            val json = withContext(Dispatchers.IO) { database.getBaseNoteDao().getImages(id) }
             val original = Converters.jsonToFiles(json)
             val images = ArrayList<FileAttachment>(original.size)
             original.filterNotTo(images) { image -> deletedImages.contains(image) }
@@ -235,12 +234,12 @@ class ViewImageActivity : LockedActivity<ActivityViewImageBinding>() {
                 val ci = requireNotNull(currentImage) { "currentImage is null" }
                 val file = application.resolveAttachmentFile(SUBFOLDER_IMAGES, ci.localName)
                 if (file != null && file.exists()) {
-                    val output = contentResolver.openOutputStream(uri) as FileOutputStream
-                    output.channel.truncate(0)
-                    val input = FileInputStream(file)
-                    input.copyTo(output)
-                    input.close()
-                    output.close()
+                    // "wt" empties a file that is there. Not every document provider gives a
+                    // FileOutputStream that can be truncated.
+                    val output =
+                        runCatching { contentResolver.openOutputStream(uri, "wt") }.getOrNull()
+                            ?: contentResolver.openOutputStream(uri)
+                    output?.use { stream -> FileInputStream(file).use { it.copyTo(stream) } }
                 }
             }
             Toast.makeText(this@ViewImageActivity, R.string.saved_to_device, Toast.LENGTH_LONG)

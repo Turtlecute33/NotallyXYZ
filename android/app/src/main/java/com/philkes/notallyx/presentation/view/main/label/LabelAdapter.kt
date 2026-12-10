@@ -41,7 +41,8 @@ data class LabelData(val value: String, var visibleInNavigation: Boolean, val or
 private object DiffCallback : DiffUtil.ItemCallback<LabelData>() {
 
     override fun areItemsTheSame(oldItem: LabelData, newItem: LabelData): Boolean {
-        return oldItem == newItem
+        // The same label with a new order or visibility is a change, not a new row.
+        return oldItem.value == newItem.value
     }
 
     override fun areContentsTheSame(oldItem: LabelData, newItem: LabelData): Boolean {

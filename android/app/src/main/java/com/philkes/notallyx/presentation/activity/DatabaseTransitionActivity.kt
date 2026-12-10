@@ -16,6 +16,7 @@ import com.philkes.notallyx.presentation.showToast
 import com.philkes.notallyx.presentation.viewmodel.preference.BiometricLock
 import com.philkes.notallyx.presentation.viewmodel.preference.NotallyXPreferences
 import com.philkes.notallyx.presentation.viewmodel.preference.Theme
+import com.philkes.notallyx.sync.SyncManager
 import com.philkes.notallyx.utils.backup.FILE_TIMESTAMP_FORMAT
 import com.philkes.notallyx.utils.backup.copyDatabase
 import com.philkes.notallyx.utils.copyToLarge
@@ -32,6 +33,7 @@ import com.philkes.notallyx.utils.showErrorDialog
 import java.io.File
 import java.util.Date
 import javax.crypto.Cipher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
@@ -227,13 +229,23 @@ class DatabaseTransitionActivity : AppCompatActivity() {
             context.startActivity(intent)
         }
 
+        /**
+         * Runs [block] on Dispatchers.IO while no sync runs: a sync must not write to the database
+         * while its files are copied or replaced.
+         */
+        private suspend fun <T> withoutSync(
+            app: Application,
+            block: suspend CoroutineScope.() -> T,
+        ): T = SyncManager.get(app).withoutSync { withContext(Dispatchers.IO, block) }
+
         suspend fun enableDataInPublic(
             app: Application,
             preferences: NotallyXPreferences,
             callback: (() -> Unit)? = null,
         ) {
             val database = NotallyDatabase.getDatabase(app)
-            withContext(Dispatchers.IO) {
+            var checkedDatabase: NotallyDatabase? = null
+            withoutSync(app) {
                 NotallyDatabase.startReplacement()
                 try {
                     database.value!!.checkpoint()
@@ -265,12 +277,14 @@ class DatabaseTransitionActivity : AppCompatActivity() {
                         )
                     }
                     app.migrateAllAttachments(toPrivate = false)
+                    checkedDatabase = notallyDatabase
                 } catch (e: Exception) {
                     NotallyDatabase.postNewInstance(app, dataInPublic = false)
                     throw e
                 }
             }
-            NotallyDatabase.postNewInstance(app, dataInPublic = true)
+            // The database that was checked is used: a second one would leave this one open.
+            NotallyDatabase.postInstance(checkedDatabase!!)
             preferences.dataInPublicFolder.save(true)
             callback?.invoke()
         }
@@ -281,7 +295,8 @@ class DatabaseTransitionActivity : AppCompatActivity() {
             callback: (() -> Unit)? = null,
         ) {
             val database = NotallyDatabase.getDatabase(app)
-            withContext(Dispatchers.IO) {
+            var checkedDatabase: NotallyDatabase? = null
+            withoutSync(app) {
                 NotallyDatabase.startReplacement()
                 try {
                     database.value!!.checkpoint()
@@ -313,13 +328,17 @@ class DatabaseTransitionActivity : AppCompatActivity() {
                         )
                     }
                     app.migrateAllAttachments(toPrivate = true)
+                    checkedDatabase = notallyDatabase
                 } catch (e: Exception) {
                     NotallyDatabase.postNewInstance(app, dataInPublic = true)
                     throw e
                 }
             }
-            NotallyDatabase.postNewInstance(app, dataInPublic = false)
+            // The database that was checked is used: a second one would leave this one open.
+            NotallyDatabase.postInstance(checkedDatabase!!)
             preferences.dataInPublicFolder.save(false)
+            // The notes are private now: no copy of the database stays in the public folder.
+            NotallyDatabase.getExternalDatabaseFiles(app).forEach { it.delete() }
             callback?.invoke()
         }
 
@@ -329,7 +348,7 @@ class DatabaseTransitionActivity : AppCompatActivity() {
             cipher: Cipher,
         ) {
             val passphrase = preferences.databaseEncryptionKey.init(cipher)
-            withContext(Dispatchers.IO) {
+            withoutSync(app) {
                 preferences.iv.save(cipher.iv)
                 NotallyDatabase.startReplacement()
                 try {
@@ -396,7 +415,7 @@ class DatabaseTransitionActivity : AppCompatActivity() {
             val passphrase =
                 cipher?.doFinal(encryptedPassphrase)
                     ?: preferences.fallbackDatabaseEncryptionKey.value!!
-            withContext(Dispatchers.IO) {
+            withoutSync(app) {
                 NotallyDatabase.startReplacement()
                 try {
                     val (_, dbFileCopy) = app.copyDatabase(decrypt = false, suffix = "-decrypt")

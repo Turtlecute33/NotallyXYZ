@@ -28,6 +28,8 @@ class PreviewImageVH(
 
     fun bind(file: File?) {
         if (file?.exists() == false) {
+            // A reused view must not show the image that it had before.
+            Glide.with(binding.ImageView).clear(binding.ImageView)
             binding.Message.visibility = View.VISIBLE
             return
         }

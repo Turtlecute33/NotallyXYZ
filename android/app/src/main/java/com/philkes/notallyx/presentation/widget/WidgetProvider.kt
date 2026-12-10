@@ -127,7 +127,8 @@ class WidgetProvider : AppWidgetProvider() {
                 }
             }
         } else {
-            baseNoteDao.updateChecked(noteId, childPosition, false)
+            // The parent already has the new state: only the child changes.
+            baseNoteDao.updateChecked(noteId, childPosition, checked)
         }
     }
 
@@ -213,6 +214,8 @@ class WidgetProvider : AppWidgetProvider() {
                                 Intent(context, WidgetProvider::class.java)
                                     .apply {
                                         action = ACTION_SELECT_NOTE
+                                        // The note is picked for this widget.
+                                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
                                         data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
                                     }
                                     .asPendingIntent(context),
@@ -237,6 +240,8 @@ class WidgetProvider : AppWidgetProvider() {
                                 Intent(context, WidgetProvider::class.java)
                                     .apply {
                                         action = ACTION_SELECT_NOTE
+                                        // The note is picked for this widget.
+                                        putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
                                         data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
                                     }
                                     .asPendingIntent(context),

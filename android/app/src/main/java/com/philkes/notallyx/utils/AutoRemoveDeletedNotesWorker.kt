@@ -7,6 +7,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ListenableWorker
 import androidx.work.WorkerParameters
 import com.philkes.notallyx.data.NotallyDatabase
+import com.philkes.notallyx.data.dao.MAX_QUERY_IDS
 import com.philkes.notallyx.data.model.Converters
 import com.philkes.notallyx.presentation.format
 import com.philkes.notallyx.presentation.viewmodel.preference.NotallyXPreferences
@@ -50,15 +51,17 @@ suspend fun ContextWrapper.removeOldDeletedNotes(
     return try {
         val ids = baseNoteDao.getDeletedNoteIdsOlderThan(before)
         if (ids.isNotEmpty()) {
-            val imageStrings = baseNoteDao.getImages(ids)
-            val fileStrings = baseNoteDao.getFiles(ids)
-            val audioStrings = baseNoteDao.getAudios(ids)
+            // Android 11 and older allow at most 999 values in one query.
+            val chunks = ids.toList().chunked(MAX_QUERY_IDS).map { it.toLongArray() }
+            val imageStrings = chunks.flatMap { baseNoteDao.getImages(it) }
+            val fileStrings = chunks.flatMap { baseNoteDao.getFiles(it) }
+            val audioStrings = chunks.flatMap { baseNoteDao.getAudios(it) }
 
             val images = imageStrings.flatMap { json -> Converters.jsonToFiles(json) }
             val files = fileStrings.flatMap { json -> Converters.jsonToFiles(json) }
             val audios = audioStrings.flatMap { json -> Converters.jsonToAudios(json) }
 
-            baseNoteDao.delete(ids)
+            chunks.forEach { baseNoteDao.delete(it) }
             deleteAttachments(images + files + audios, ids)
             log(
                 AutoRemoveDeletedNotesWorker.TAG,

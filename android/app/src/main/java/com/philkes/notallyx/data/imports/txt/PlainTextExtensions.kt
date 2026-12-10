@@ -26,17 +26,19 @@ fun CharSequence.findListSyntaxRegex(
         } else {
             { string -> startsWith(string) }
         }
+    // The indent is spaces and tabs only: a blank line or "\r\n" must not make the next item a
+    // child.
     if (checkCallback("- [ ]") || checkCallback("- [x]")) {
-        return "\n?(\\s*)-? ?\\[? ?([xX]?)\\]?(.*)".toRegex()
+        return "\n?([ \\t]*)-? ?\\[? ?([xX]?)\\]?(.*)".toRegex()
     }
     if (checkCallback("[ ]") || checkCallback("[✓]")) {
-        return "\n?(\\s*)\\[? ?(✓?)\\]?(.*)".toRegex()
+        return "\n?([ \\t]*)\\[? ?(✓?)\\]?(.*)".toRegex()
     }
     if (checkCallback("-") || checkCallback("*")) {
-        return "\n?(\\s*)[-*]?\\s*()(.*)".toRegex()
+        return "\n?([ \\t]*)[-*]?[ \\t]*()(.*)".toRegex()
     }
     if (plainNewLineAllowed && contains("\n")) {
-        return "\n?(\\s*)()(.*)".toRegex()
+        return "\n?([ \\t]*)()(.*)".toRegex()
     }
     return null
 }

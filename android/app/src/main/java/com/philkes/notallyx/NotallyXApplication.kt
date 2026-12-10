@@ -150,7 +150,9 @@ class NotallyXApplication : Application(), Application.ActivityLifecycleCallback
                 val backupFolder = preferences.backupsFolder.value
                 if (onSaveBefore == false && onSave && backupFolder != EMPTY_PATH) {
                     runOnIODispatcher {
-                        autoBackupOnSave(backupFolder, preferences.backupPassword.value, null)
+                        val password =
+                            preferences.backupPasswordOrNull() ?: return@runOnIODispatcher
+                        autoBackupOnSave(backupFolder, password, null)
                     }
                 }
             }
@@ -200,7 +202,9 @@ class NotallyXApplication : Application(), Application.ActivityLifecycleCallback
             }
         }
 
-        applicationScope.launch {
+        // Not on the main thread: the encrypted preferences and the backup folder are slow to read.
+        applicationScope.launch(Dispatchers.IO) {
+            if (preferences.backupPasswordOrNull() == null) return@launch
             preferences.backupPassword.flow.withPrevious().collect {
                 (previousBackupPassword, backupPassword) ->
                 if (preferences.backupOnSave.value) {
@@ -320,7 +324,8 @@ class NotallyXApplication : Application(), Application.ActivityLifecycleCallback
     private fun checkUpdateAutoBackupOnSave(backupFolderBefore: String?, backupFolder: String) {
         if (preferences.backupOnSave.value && folderChanged(backupFolderBefore, backupFolder)) {
             runOnIODispatcher {
-                autoBackupOnSave(backupFolder, preferences.backupPassword.value, null)
+                val password = preferences.backupPasswordOrNull() ?: return@runOnIODispatcher
+                autoBackupOnSave(backupFolder, password, null)
             }
         }
     }

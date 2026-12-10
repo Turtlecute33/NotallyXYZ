@@ -278,4 +278,19 @@ class ListManagerWithChangeHistoryTest : ListManagerTestBase() {
         "Parent6".assertChildren("Child4")
         //        "Parent".assertChildren()
     }
+
+    @Test
+    fun `a change without history after undo does not change the undo state`() {
+        setSorting(ListItemSort.NO_AUTO_SORT)
+        listManager.add()
+        changeHistory.undo()
+        // E.g. the empty item that moveFocusToNext adds.
+        listManager.add(pushChange = false)
+        changeHistory.redo()
+
+        changeHistory.undo()
+
+        items.assertSize(6)
+        items.assertOrder("A", "B", "C", "D", "E", "F")
+    }
 }

@@ -60,7 +60,9 @@ class AudioControlView(context: Context, attrs: AttributeSet) : RelativeLayout(c
 
     fun setDuration(milliseconds: Long?) {
         duration = milliseconds
-        progress.valueTo = milliseconds?.toFloat() ?: Int.MAX_VALUE.toFloat()
+        // The Slider throws if valueTo is not above valueFrom (0), e.g. for an imported audio of
+        // duration 0.
+        progress.valueTo = (milliseconds?.toFloat() ?: Int.MAX_VALUE.toFloat()).coerceAtLeast(1f)
         length.text = milliseconds?.let { DateUtils.formatElapsedTime(recycle, it / 1000) } ?: "-"
     }
 

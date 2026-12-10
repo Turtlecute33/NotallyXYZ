@@ -500,7 +500,12 @@ fun Context.isSystemInDarkMode(): Boolean {
 
 fun ContentResolver.determineMimeTypeAndExtension(uri: Uri, proposedMimeType: String?) =
     if (proposedMimeType != null && proposedMimeType.contains("/")) {
-        Pair(proposedMimeType, ".${uri.lastPathSegment?.substringAfterLast(".")}")
+        // A path without a file extension, for example "content://media/external/images/media/12",
+        // takes the extension of the MIME type.
+        val extension =
+            uri.lastPathSegment?.substringAfterLast(".", "")?.takeIf { it.matches(EXTENSION) }
+                ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(proposedMimeType)
+        Pair(proposedMimeType, extension?.let { ".$it" } ?: "")
     } else {
         val actualMimeType = getType(uri) ?: "application/octet-stream"
         Pair(
@@ -509,6 +514,8 @@ fun ContentResolver.determineMimeTypeAndExtension(uri: Uri, proposedMimeType: St
                 ?: "",
         )
     }
+
+private val EXTENSION = Regex("[A-Za-z0-9]{1,10}")
 
 fun Intent.wrapWithChooser(context: Context, titleResId: Int? = null): Intent =
     Intent.createChooser(this, titleResId?.let { context.getText(it) })

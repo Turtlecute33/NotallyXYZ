@@ -8,6 +8,7 @@ import android.content.pm.ServiceInfo
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.getSystemService
@@ -72,10 +73,20 @@ class AudioRecordService : Service() {
         lastStart = 0L
     }
 
-    fun stop() {
-        recorder.stop()
+    /** False if there is no recording, for example after a stop right after the start. */
+    fun stop(): Boolean {
+        // MediaRecorder throws if it has no audio data yet or if it is stopped already.
+        val recorded =
+            try {
+                recorder.stop()
+                true
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "No recording", e)
+                false
+            }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+        return recorded
     }
 
     fun getBase(): Long {

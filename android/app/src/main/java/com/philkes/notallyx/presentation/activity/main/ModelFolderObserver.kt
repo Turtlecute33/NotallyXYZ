@@ -15,9 +15,9 @@ import com.philkes.notallyx.data.model.Folder
 import com.philkes.notallyx.presentation.activity.note.NoteActionHandler
 import com.philkes.notallyx.presentation.add
 import com.philkes.notallyx.presentation.checkNotificationPermission
-import com.philkes.notallyx.presentation.collectIn
 import com.philkes.notallyx.presentation.getQuantityString
 import com.philkes.notallyx.presentation.movedToResId
+import com.philkes.notallyx.presentation.repeatOnLifecycleScope
 import com.philkes.notallyx.presentation.setCancelButton
 import com.philkes.notallyx.presentation.view.misc.tristatecheckbox.TriStateCheckBox
 import com.philkes.notallyx.presentation.view.misc.tristatecheckbox.setMultiChoiceTriStateItems
@@ -27,6 +27,7 @@ import com.philkes.notallyx.utils.deleteAttachments
 import com.philkes.notallyx.utils.shareNote
 import com.philkes.notallyx.utils.showColorSelectDialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -165,15 +166,21 @@ class ModelFolderObserver(
         }
     }
 
+    private var countJob: Job? = null
+
     private fun StateFlow<Int>.observeCount(
         lifecycleOwner: LifecycleOwner,
         share: MenuItem,
         onCountChange: ((Int) -> Unit)? = null,
     ) {
-        collectIn(lifecycleOwner) { count ->
-            activity.binding.ActionMode.title = count.toString()
-            onCountChange?.invoke(count)
-            share.isVisible = count == 1
+        // onChanged runs on each start of the activity: only the collector of the new menu stays.
+        countJob?.cancel()
+        countJob = lifecycleOwner.repeatOnLifecycleScope {
+            collect { count ->
+                activity.binding.ActionMode.title = count.toString()
+                onCountChange?.invoke(count)
+                share.isVisible = count == 1
+            }
         }
     }
 

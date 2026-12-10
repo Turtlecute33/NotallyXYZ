@@ -208,7 +208,8 @@ private fun shiftAllOrdersAfterItem(list: List<ListItem>, item: ListItem) {
     val sortedByOrders = list.sortedBy { it.order }
     val position = sortedByOrders.indexOfFirst { it.id == item.id }
     for (i in position + 1..sortedByOrders.lastIndex) {
-        sortedByOrders[i].order = sortedByOrders[i].order!! + 1
+        // An item without order gets one later in initOrders.
+        sortedByOrders[i].order = sortedByOrders[i].order?.plus(1) ?: continue
     }
 }
 

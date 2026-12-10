@@ -3,6 +3,7 @@ package com.philkes.notallyx.data.imports
 // TODO: wait for new roboelectric version for API 35
 //  see https://github.com/robolectric/robolectric/pull/9680
 
+import android.app.AlarmManager
 import android.app.Application
 import androidx.core.net.toUri
 import androidx.room.Room
@@ -17,6 +18,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.Base64
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import javax.imageio.ImageIO
 import kotlinx.coroutines.runBlocking
 import org.assertj.core.api.Assertions.assertThat
@@ -25,7 +29,9 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlarmManager
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -74,6 +80,37 @@ class NotesImporterTest {
     @Test
     fun `importFiles Quillpad`() {
         testImport(ImportSource.QUILLPAD, 9)
+    }
+
+    @Test
+    fun `importFiles Quillpad schedules a reminder in the future`() {
+        ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val source = prepareImportSources(ImportSource.QUILLPAD)
+        // The reminder of the test backup is in the past: move it one hour into the future.
+        val future = System.currentTimeMillis() / 1000 + 3600
+        val zip = File(source.parentFile, "future.zip")
+        ZipInputStream(source.inputStream()).use { input ->
+            ZipOutputStream(zip.outputStream()).use { output ->
+                generateSequence { input.nextEntry }
+                    .forEach { entry ->
+                        output.putNextEntry(ZipEntry(entry.name))
+                        val bytes = input.readBytes()
+                        output.write(
+                            if (entry.name == "backup.json")
+                                String(bytes).replace("1776012540", "$future").toByteArray()
+                            else bytes
+                        )
+                        output.closeEntry()
+                    }
+            }
+        }
+
+        runBlocking {
+            NotesImporter(application, database).import(zip.toUri(), ImportSource.QUILLPAD)
+        }
+
+        val alarmManager = application.getSystemService(AlarmManager::class.java)
+        assertThat(shadowOf(alarmManager).scheduledAlarms).hasSize(1)
     }
 
     @Test

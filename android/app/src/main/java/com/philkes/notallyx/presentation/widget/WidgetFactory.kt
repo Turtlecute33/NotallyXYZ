@@ -172,7 +172,8 @@ class WidgetFactory(
         setInt(viewId, "setColorFilter", color)
     }
 
-    override fun getViewTypeCount() = 3
+    // Note, list header, list item and child item.
+    override fun getViewTypeCount() = 4
 
     override fun hasStableIds(): Boolean {
         return false

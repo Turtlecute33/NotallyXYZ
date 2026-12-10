@@ -2,6 +2,8 @@ package android.print
 
 import android.content.ContentResolver
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -20,13 +22,29 @@ fun Context.printPdf(file: DocumentFile, content: String, pdfPrintListener: PdfP
     webView.settings.blockNetworkLoads = true
     webView.settings.blockNetworkImage = true
     webView.settings.allowFileAccess = false
+    webView.settings.allowContentAccess = false
+    // The WebView is not shown: free it when the PDF is written or the print failed. Later, not
+    // inside the callback of the WebView itself.
+    val destroy = { Handler(Looper.getMainLooper()).post { webView.destroy() } }
+    val listener =
+        object : PdfPrintListener {
+            override fun onSuccess(file: DocumentFile) {
+                destroy()
+                pdfPrintListener.onSuccess(file)
+            }
+
+            override fun onFailure(message: CharSequence?) {
+                destroy()
+                pdfPrintListener.onFailure(message)
+            }
+        }
     webView.loadDataWithBaseURL(null, content, "text/html", "utf-8", null)
     webView.webViewClient =
         object : WebViewClient() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 val adapter = webView.createPrintDocumentAdapter(file.nameWithoutExtension!!)
-                contentResolver.printPdf(file, adapter, pdfPrintListener)
+                contentResolver.printPdf(file, adapter, listener)
             }
 
             @Suppress("DEPRECATION")

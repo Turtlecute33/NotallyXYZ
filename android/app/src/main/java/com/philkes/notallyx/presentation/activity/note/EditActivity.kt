@@ -136,9 +136,9 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         }
 
     private val autoSaveHandler = Handler(Looper.getMainLooper())
-    private var syncRegisteredId = 0L
     private val autoSaveRunnable = Runnable {
         lifecycleScope.launch(Dispatchers.Main) {
+            if (!isNoteLoaded) return@launch
             updateModel()
             if (notallyModel.isModified()) {
                 Log.d(TAG, "Auto-saving note...")
@@ -147,9 +147,16 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         }
     }
 
+    /**
+     * False while the note is read from the database. The model is still empty then: a save could
+     * write an empty note, or delete the note because it looks empty.
+     */
+    private val isNoteLoaded
+        get() = notallyModel.originalNote != null
+
     override fun finish() {
         lifecycleScope.launch(Dispatchers.Main.immediate) {
-            checkSave()
+            if (isNoteLoaded) checkSave()
             super.finish()
         }
     }
@@ -170,8 +177,9 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putLong("id", notallyModel.id)
-        if (savesNoteAutomatically && notallyModel.isModified()) {
+        // Before the note is loaded its id is still 0: then the intent gives the note again.
+        if (isNoteLoaded) outState.putLong("id", notallyModel.id)
+        if (savesNoteAutomatically && isNoteLoaded && notallyModel.isModified()) {
             lifecycleScope.launch { saveNote() }
         }
     }
@@ -190,7 +198,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
         val selectedId = intent.getLongExtra(EXTRA_SELECTED_BASE_NOTE, -1L)
         if (selectedId != -1L) {
             lifecycleScope.launch {
-                checkSave()
+                if (isNoteLoaded) checkSave()
                 loadNote(selectedId, null, null, false)
             }
         }
@@ -213,7 +221,7 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
 
         initChangeHistory()
         lifecycleScope.launch {
-            val persistedId = savedInstanceState?.getLong("id")
+            val persistedId = savedInstanceState?.takeIf { it.containsKey("id") }?.getLong("id")
             val selectedId = intent.getLongExtra(EXTRA_SELECTED_BASE_NOTE, 0L)
             val id = persistedId ?: selectedId
             loadNote(id, persistedId, savedInstanceState, true)
@@ -269,11 +277,11 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
     /** Tells the sync engine that [id] is open in the editor. A new note has the id 0. */
     private fun registerOpenNote(id: Long) {
         // After onDestroy nothing would close the registration again.
-        if (syncRegisteredId == id || isDestroyed) return
+        if (notallyModel.syncRegisteredId == id || isDestroyed) return
         val syncManager = SyncManager.get(this)
-        syncManager.noteClosed(syncRegisteredId)
+        syncManager.noteClosed(notallyModel.syncRegisteredId)
         syncManager.noteOpened(id)
-        syncRegisteredId = id
+        notallyModel.syncRegisteredId = id
     }
 
     override fun onRestart() {
@@ -365,7 +373,12 @@ abstract class EditActivity(private val type: Type) : LockedActivity<ActivityEdi
 
     override fun onDestroy() {
         autoSaveHandler.removeCallbacks(autoSaveRunnable)
-        SyncManager.get(this).noteClosed(syncRegisteredId)
+        // After a rotation the new activity keeps the registration: a sync in between must not
+        // change the note that the editor still shows.
+        if (!isChangingConfigurations) {
+            SyncManager.get(this).noteClosed(notallyModel.syncRegisteredId)
+            notallyModel.syncRegisteredId = 0L
+        }
         super.onDestroy()
     }
 

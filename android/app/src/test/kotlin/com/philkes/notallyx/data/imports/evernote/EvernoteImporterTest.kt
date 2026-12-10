@@ -160,6 +160,26 @@ class EvernoteImporterTest {
     }
 
     @Test
+    fun `parseExport note without dates`() {
+        val enex =
+            """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <en-export>
+              <note>
+                <title>No dates</title>
+                <content><![CDATA[<en-note><div>Text</div></en-note>]]></content>
+              </note>
+            </en-export>
+            """
+                .trimIndent()
+
+        val note = importer.parseExport(enex.byteInputStream())!!.notes.single().mapToBaseNote()
+
+        assertThat(note.title).isEqualTo("No dates")
+        assertThat(note.body).isEqualTo("Text")
+    }
+
+    @Test
     fun `mapToBaseNote exported list without text stays a list`() {
         val inputStream: InputStream =
             javaClass.classLoader!!.getResourceAsStream("imports/evernote/Notebook.enex")!!

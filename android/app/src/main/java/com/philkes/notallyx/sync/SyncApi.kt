@@ -2,6 +2,7 @@ package com.philkes.notallyx.sync
 
 import android.util.Base64
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -17,6 +18,9 @@ class SyncApi(serverUrl: String, private val bearer: String) {
 
     class HttpException(val code: Int, val error: String?) :
         IOException("HTTP $code ${error ?: ""}")
+
+    /** A blob is larger than this app downloads. */
+    class TooLargeException : IOException("Blob too large")
 
     /** The `deleted` flag of the server is not read: only a sealed tombstone is a deletion. */
     class RemoteChange(val kind: String, val id: String, val seq: Long, val data: ByteArray?)
@@ -38,6 +42,9 @@ class SyncApi(serverUrl: String, private val bearer: String) {
     class Result(val kind: String, val id: String, val seq: Long, val conflict: Boolean)
 
     class BlobInfo(val id: String, val size: Long, val created: Long)
+
+    /** [serverTime] is the `Date` of the response in ms, null if it has none. */
+    class BlobList(val blobs: List<BlobInfo>, val serverTime: Long?)
 
     fun createAccount(invite: String): Boolean =
         request("POST", "/account", JSONObject().put("invite", invite)).optBoolean("created")
@@ -63,13 +70,21 @@ class SyncApi(serverUrl: String, private val bearer: String) {
                     c.getString("kind"),
                     c.getString("id"),
                     c.getLong("seq"),
-                    c.optString("data")
+                    (if (c.isNull("data")) "" else c.optString("data"))
                         .takeIf { it.isNotEmpty() }
-                        ?.let { Base64.decode(it, Base64.DEFAULT) },
+                        ?.let(::decodeOrNull),
                 )
             }
         return Page(changes, json.getLong("seq"), json.optBoolean("more"))
     }
+
+    /** Data that is not base64 does not open: the engine skips or repairs it like that. */
+    private fun decodeOrNull(text: String): ByteArray? =
+        try {
+            Base64.decode(text, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
 
     fun push(changes: List<OutChange>): List<Result> {
         val array = JSONArray()
@@ -102,12 +117,17 @@ class SyncApi(serverUrl: String, private val bearer: String) {
         return (0 until array.length()).map { array.getString(it) }.toSet()
     }
 
-    fun listBlobs(): List<BlobInfo> {
-        val array = request("GET", "/blobs").getJSONArray("blobs")
-        return (0 until array.length()).map { i ->
-            val b = array.getJSONObject(i)
-            BlobInfo(b.getString("id"), b.getLong("size"), b.getLong("created"))
-        }
+    fun listBlobs(): BlobList {
+        var date = 0L
+        val array =
+            request("GET", "/blobs") { date = it.getHeaderFieldDate("Date", 0L) }
+                .getJSONArray("blobs")
+        val blobs =
+            (0 until array.length()).map { i ->
+                val b = array.getJSONObject(i)
+                BlobInfo(b.getString("id"), b.getLong("size"), b.getLong("created"))
+            }
+        return BlobList(blobs, date.takeIf { it > 0 })
     }
 
     fun putBlob(id: String, length: Long, write: (OutputStream) -> Unit) {
@@ -116,23 +136,69 @@ class SyncApi(serverUrl: String, private val bearer: String) {
             connection.doOutput = true
             connection.setFixedLengthStreamingMode(length)
             connection.setRequestProperty("Content-Type", "application/octet-stream")
-            connection.outputStream.use(write)
+            try {
+                connection.outputStream.use(write)
+            } catch (e: IOException) {
+                throw refusedUpload(length) ?: e
+            }
             check(connection)
         } finally {
             connection.disconnect()
         }
     }
 
-    /** Returns false if the blob does not exist on the server. */
+    /**
+     * The server answers 413 and 507 before it reads the body of an upload, and then closes the
+     * connection: the upload fails with a write error and without the status. The limits of the
+     * account tell if it was one of these. Null if not.
+     */
+    private fun refusedUpload(length: Long): HttpException? {
+        val info =
+            try {
+                account()
+            } catch (_: Exception) {
+                return null
+            }
+        val maxBlob = info.optLong("maxBlobBytes")
+        val maxAccount = info.optLong("maxAccountBytes")
+        return when {
+            maxBlob > 0 && length > maxBlob -> HttpException(413, "too_large")
+            maxAccount > 0 && info.optLong("bytes") + length > maxAccount ->
+                HttpException(507, "quota_exceeded")
+            else -> null
+        }
+    }
+
+    /**
+     * Returns false if the blob does not exist on the server.
+     *
+     * @throws TooLargeException if the blob is larger than [MAX_BLOB_DOWNLOAD].
+     */
     fun getBlob(id: String, read: (InputStream) -> Unit): Boolean {
         val connection = open("GET", "/blobs/$id", readTimeoutMs = 120_000)
         try {
             if (connection.responseCode == HttpURLConnection.HTTP_NOT_FOUND) return false
             check(connection)
-            connection.inputStream.use(read)
+            // A fixed limit: the server could report any size.
+            if (connection.contentLengthLong > MAX_BLOB_DOWNLOAD) throw TooLargeException()
+            connection.inputStream.use { read(LimitedInputStream(it, MAX_BLOB_DOWNLOAD)) }
             return true
         } finally {
             connection.disconnect()
+        }
+    }
+
+    /** Fails when more than [left] bytes are read, so that a blob cannot fill the storage. */
+    private class LimitedInputStream(input: InputStream, private var left: Long) :
+        FilterInputStream(input) {
+        override fun read(): Int = super.read().also { if (it >= 0) count(1) }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            super.read(b, off, len).also { if (it > 0) count(it.toLong()) }
+
+        private fun count(n: Long) {
+            left -= n
+            if (left < 0) throw TooLargeException()
         }
     }
 
@@ -159,6 +225,7 @@ class SyncApi(serverUrl: String, private val bearer: String) {
         path: String,
         body: JSONObject? = null,
         readTimeoutMs: Int = 60_000,
+        onResponse: ((HttpURLConnection) -> Unit)? = null,
     ): JSONObject {
         val connection = open(method, path, readTimeoutMs)
         try {
@@ -170,6 +237,7 @@ class SyncApi(serverUrl: String, private val bearer: String) {
                 connection.outputStream.use { it.write(bytes) }
             }
             check(connection)
+            onResponse?.invoke(connection)
             if (connection.responseCode == HttpURLConnection.HTTP_NO_CONTENT) return JSONObject()
             val text = connection.inputStream.use { it.readLimited(32 shl 20).decodeToString() }
             return if (text.isBlank()) JSONObject() else JSONObject(text)
@@ -205,6 +273,9 @@ class SyncApi(serverUrl: String, private val bearer: String) {
     }
 
     companion object {
+        /** The largest blob that this app downloads, the same as on the other clients. */
+        const val MAX_BLOB_DOWNLOAD = 1L shl 30
+
         /** Only HTTPS. Plain HTTP is accepted for a server on this device or the emulator host. */
         fun isAllowedUrl(url: String, allowLocalHttp: Boolean): Boolean {
             val parsed =
