@@ -83,6 +83,7 @@
     <string name="cant_load_file">Can’t load file. It may have been moved or deleted</string>
     <string name="cant_load_image">Can’t load image. It may have been moved or deleted</string>
     <string name="cant_open_link">Can’t open link</string>
+    <string name="card_size">Card size</string>
     <string name="change_color">Change Color</string>
     <string name="change_color_default_message">The ★ marks the default color for new notes.</string>
     <string name="change_color_message">Pick a color or create a new one.\nYou can also edit a Color by long pressing it.</string>
@@ -211,6 +212,7 @@
     <string name="exporting_backup">Exporting backup</string>
     <string name="extracted_files">Files extracted</string>
     <string name="filter">Filter</string>
+    <string name="fit_content">Fit content</string>
     <string name="folder">Folder</string>
     <string name="follow_system">Follow system</string>
     <string name="google_keep">Google Keep</string>

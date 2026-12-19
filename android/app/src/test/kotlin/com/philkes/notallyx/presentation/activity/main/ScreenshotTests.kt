@@ -32,14 +32,18 @@ import com.philkes.notallyx.data.ShadowContextImplMedia
 import com.philkes.notallyx.data.imports.google.GoogleKeepImporterTest.Companion.createBaseNote
 import com.philkes.notallyx.data.model.Label
 import com.philkes.notallyx.data.model.Reminder
+import com.philkes.notallyx.data.model.Type
 import com.philkes.notallyx.presentation.activity.main.MainActivity.Companion.EXTRA_FRAGMENT_TO_OPEN
 import com.philkes.notallyx.presentation.activity.note.EditActivity.Companion.EXTRA_SELECTED_BASE_NOTE
 import com.philkes.notallyx.presentation.activity.note.EditNoteActivity
+import com.philkes.notallyx.presentation.viewmodel.preference.CardSize
+import com.philkes.notallyx.presentation.viewmodel.preference.NotesView
 import com.philkes.notallyx.test.FakeAndroidKeyStore
 import com.philkes.notallyx.test.byContentDescription
 import com.philkes.notallyx.test.byId
 import com.philkes.notallyx.test.byText
 import com.philkes.notallyx.test.context
+import com.philkes.notallyx.test.createListItem
 import com.philkes.notallyx.test.database
 import com.philkes.notallyx.test.generateNotes
 import com.philkes.notallyx.test.onPositionView
@@ -359,6 +363,58 @@ class ScreenshotTests {
                     "${ScreenshotTests::class.java.simpleName}/notesOverview/${"%02d".format(it)}_notes_overview_scroll.png"
                 },
             )
+        }
+    }
+
+    /** No preview and a card size: a card shows the title, an untitled card its first line. */
+    @Test
+    fun notesOverviewTitlesOnly() = runTest {
+        val items = listOf(createListItem("First item"), createListItem("Second item"))
+        val notes =
+            listOf(
+                    createBaseNote(title = "Note", body = "Hidden body"),
+                    createBaseNote(title = "List", type = Type.LIST, items = items),
+                    createBaseNote(title = "", body = "First line\nSecond line"),
+                    createBaseNote(title = "", type = Type.LIST, items = items),
+                    createBaseNote(
+                        title = "A long title that needs more than one line",
+                        body = "Hidden body",
+                    ),
+                )
+                .mapIndexed { idx, note ->
+                    note.copy(
+                        timestamp = fixedTime.time - idx,
+                        modifiedTimestamp = fixedTime.time - idx,
+                    )
+                }
+        val ids =
+            withContext(Dispatchers.IO) {
+                preferences.apply {
+                    maxItems.save(0)
+                    maxLines.save(0)
+                    cardSize.save(CardSize.MEDIUM)
+                    notesView.save(NotesView.GRID)
+                }
+                database.getBaseNoteDao().insert(notes)
+            }
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                onView(isRoot())
+                    .captureRoboImage(
+                        "${ScreenshotTests::class.java.simpleName}/notesOverviewTitlesOnly/00_initial.png"
+                    )
+            }
+        } finally {
+            // The other tests of this class use the same settings and database
+            withContext(Dispatchers.IO) {
+                preferences.apply {
+                    maxItems.save(maxItems.defaultValue)
+                    maxLines.save(maxLines.defaultValue)
+                    cardSize.save(cardSize.defaultValue)
+                    notesView.save(notesView.defaultValue)
+                }
+                database.getBaseNoteDao().delete(ids.toLongArray())
+            }
         }
     }
 

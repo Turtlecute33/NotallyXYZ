@@ -37,6 +37,7 @@ import com.philkes.notallyx.presentation.view.misc.ItemListener
 import com.philkes.notallyx.presentation.view.misc.highlightableview.HighlightableTextView
 import com.philkes.notallyx.presentation.view.misc.highlightableview.SEARCH_SNIPPET_ITEM_LINES
 import com.philkes.notallyx.presentation.view.note.listitem.init
+import com.philkes.notallyx.presentation.viewmodel.preference.CardSize
 import com.philkes.notallyx.presentation.viewmodel.preference.DateFormat
 import com.philkes.notallyx.presentation.viewmodel.preference.NotesSortBy
 import com.philkes.notallyx.presentation.viewmodel.preference.TimeFormat
@@ -45,11 +46,15 @@ import com.philkes.notallyx.presentation.viewmodel.preference.displaySmallerSize
 import com.philkes.notallyx.presentation.viewmodel.preference.displayTitleSize
 import java.io.File
 
+/** The text size that the card sizes are made for. */
+private const val DEFAULT_TEXT_SIZE = 16f
+
 data class BaseNoteVHPreferences(
     val textSize: Float,
     val maxItems: Int,
     val maxLines: Int,
     val maxTitleLines: Int,
+    val cardSize: CardSize,
     val hideLabels: Boolean,
     val hideImages: Boolean,
     val sortedBy: NotesSortBy,
@@ -80,6 +85,9 @@ class BaseNoteVH(
 
             Title.maxLines = preferences.maxTitleLines
             Note.maxLines = preferences.maxLines
+            // Grows with the text size, like the macOS card
+            root.minimumHeight =
+                (preferences.cardSize.minHeightDp * preferences.textSize / DEFAULT_TEXT_SIZE).dp
 
             root.setOnClickListener { listener.onClick(absoluteAdapterPosition) }
 
@@ -142,15 +150,6 @@ class BaseNoteVH(
                     showSearchSnippet(snippet)
                 } else text = baseNote.title
             } else text = baseNote.title
-
-            setCompoundDrawablesWithIntrinsicBounds(
-                if (baseNote.type == Type.LIST && preferences.maxItems < 1)
-                    R.drawable.checkbox_small
-                else 0,
-                0,
-                0,
-                0,
-            )
         }
 
         if (preferences.hideLabels) {

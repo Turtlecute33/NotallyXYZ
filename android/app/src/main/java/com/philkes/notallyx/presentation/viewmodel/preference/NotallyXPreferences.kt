@@ -122,6 +122,8 @@ class NotallyXPreferences private constructor(private val context: ContextWrappe
             10,
             R.string.max_lines_to_display_title,
         )
+    val cardSize =
+        createEnumPreference(preferences, "cardSizeInOverview", CardSize.FIT, R.string.card_size)
     val labelsHidden = StringSetPreference("labelsHiddenInNavigation", preferences, setOf())
     val labelTagsHiddenInOverview =
         BooleanPreference(
@@ -422,6 +424,7 @@ class NotallyXPreferences private constructor(private val context: ContextWrappe
                 maxItems,
                 maxLines,
                 maxTitle,
+                cardSize,
                 secureFlag,
                 labelsHidden,
                 labelTagsHiddenInOverview,

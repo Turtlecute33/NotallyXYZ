@@ -513,6 +513,13 @@ class SettingsFragment : Fragment() {
             }
             viewLifecycleOwner.repeatOnLifecycleScope {
                 launch {
+                    cardSize.flow.collect { value ->
+                        binding.CardSize.setup(cardSize, value, requireContext()) { newValue ->
+                            model.savePreference(cardSize, newValue)
+                        }
+                    }
+                }
+                launch {
                     labelTagsHiddenInOverview.flow.collect { value ->
                         binding.LabelsHiddenInOverview.setup(
                             labelTagsHiddenInOverview,

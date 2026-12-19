@@ -102,6 +102,10 @@
             layout="@layout/preference_seekbar" />
 
         <include
+          android:id="@+id/CardSize"
+          layout="@layout/preference" />
+
+        <include
           android:id="@+id/MaxLabels"
           layout="@layout/preference_stepper" />
 

@@ -324,6 +324,14 @@ enum class NotesView(override val textResId: Int) : StaticTextProvider {
     GRID(R.string.grid),
 }
 
+/** Smallest height of a card in the overview, with or without a preview. Same as the macOS app. */
+enum class CardSize(override val textResId: Int, val minHeightDp: Int) : StaticTextProvider {
+    FIT(R.string.fit_content, 0),
+    SMALL(R.string.small, 90),
+    MEDIUM(R.string.medium, 140),
+    LARGE(R.string.large, 200),
+}
+
 enum class Theme(override val textResId: Int) : StaticTextProvider {
     LIGHT(R.string.light),
     DARK(R.string.dark),
